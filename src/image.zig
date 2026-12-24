@@ -192,6 +192,12 @@ pub fn decode(a: Allocator, bytes: []const u8, options: Options) !Image {
     return decodeItem(a, &file, file.primary_id, options);
 }
 
+/// Find the alpha auxiliary linked to a specific master.
+pub fn alphaItem(file: *const heif.Container, id: u32) !?*const heif.Item {
+    if (file.item(id) == null) return error.UnknownItem;
+    return auxiliary(file, id, .alpha);
+}
+
 /// Find the depth auxiliary linked to a specific master. No distance units
 /// are inferred from the presence of an auxiliary image.
 pub fn depthItem(file: *const heif.Container, id: u32) !?*const heif.Item {

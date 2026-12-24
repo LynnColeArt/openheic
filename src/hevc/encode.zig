@@ -33,9 +33,9 @@ fn validatePlane(p: Plane, depth: u32) !void {
     };
 }
 
-fn layout(pic: Picture) !Layout {
+fn layout(pic: Picture, w: usize, h: usize) !Layout {
     const y = pic.y;
-    if (y.width == 0 or y.height == 0 or y.width > 65528 or y.height > 65528) return error.InvalidDimensions;
+    if (y.width == 0 or y.height == 0 or w == 0 or h == 0 or w > 65528 or h > 65528) return error.InvalidDimensions;
     if (y.depth != 8 and y.depth != 10 and y.depth != 12) return error.UnsupportedBitDepth;
     try validatePlane(y, y.depth);
     var f: u32 = 0;
@@ -56,8 +56,8 @@ fn layout(pic: Picture) !Layout {
     } else if (pic.cr != null) return error.InvalidPlane;
     return .{
         .format = f,
-        .width = @intCast(std.mem.alignForward(usize, y.width, 8)),
-        .height = @intCast(std.mem.alignForward(usize, y.height, 8)),
+        .width = @intCast(std.mem.alignForward(usize, w, 8)),
+        .height = @intCast(std.mem.alignForward(usize, h, 8)),
         .dx = if (f == 1 or f == 2) 2 else 1,
         .dy = if (f == 1) 2 else 1,
     };
@@ -81,10 +81,10 @@ fn ordering(s: *Stream) !void {
     try s.ue(0);
 }
 
-fn headers(s: *Stream, y: Plane, l: Layout, opts: Options) !void {
+fn headers(s: *Stream, depth: u32, width: u32, height: u32, l: Layout, opts: Options) !void {
     try s.start(32);
     try s.bits(0x0c01ffff, 32); // VPS 0, one layer and temporal sublayer
-    try profile(s, y.depth);
+    try profile(s, depth);
     try ordering(s);
     try s.bits(0, 6);
     try s.ue(0);
@@ -93,22 +93,22 @@ fn headers(s: *Stream, y: Plane, l: Layout, opts: Options) !void {
 
     try s.start(33);
     try s.bits(1, 8);
-    try profile(s, y.depth);
+    try profile(s, depth);
     try s.ue(0);
     try s.ue(l.format);
     if (l.format == 3) try s.flag(false);
     try s.ue(l.width);
     try s.ue(l.height);
-    const crop = l.width != y.width or l.height != y.height;
+    const crop = l.width != width or l.height != height;
     try s.flag(crop);
     if (crop) {
         try s.ue(0);
-        try s.ue((l.width - @as(u32, @intCast(y.width))) / l.dx);
+        try s.ue((l.width - width) / l.dx);
         try s.ue(0);
-        try s.ue((l.height - @as(u32, @intCast(y.height))) / l.dy);
+        try s.ue((l.height - height) / l.dy);
     }
-    try s.ue(y.depth - 8);
-    try s.ue(y.depth - 8);
+    try s.ue(depth - 8);
+    try s.ue(depth - 8);
     try s.ue(0);
     try ordering(s);
     try s.ue(0); // min CB 8
@@ -154,7 +154,9 @@ fn headers(s: *Stream, y: Plane, l: Layout, opts: Options) !void {
     try s.ue(0);
     try s.bits(0, 2);
     try s.alignOne();
+}
 
+fn sliceHeader(s: *Stream) !void {
     try s.start(20); // IDR_N_LP
     try s.bits(0b10, 2);
     try s.ue(0);
@@ -393,14 +395,83 @@ const Encoder = struct {
     }
 };
 
+/// One validated picture and a common coded layout for every tile.
+/// The visible portion of an edge tile is a strided view. sample() extends
+/// its boundary through the tile and the final coding unit.
+pub const Tiles = struct {
+    pic: Picture,
+    options: Options,
+    coded: Layout,
+    width: u32,
+    height: u32,
+    columns: usize,
+    rows: usize,
+
+    pub fn init(pic: Picture, options: Options, w: usize, h: usize) !Tiles {
+        const l = try layout(pic, w, h);
+        if (w % l.dx != 0 or h % l.dy != 0) return error.InvalidTileSize;
+        const columns = (pic.y.width - 1) / w + 1;
+        const rows = (pic.y.height - 1) / h + 1;
+        if (columns > 256 or rows > 256) return error.TooManyTiles;
+        return .{
+            .pic = pic,
+            .options = options,
+            .coded = l,
+            .width = @intCast(w),
+            .height = @intCast(h),
+            .columns = columns,
+            .rows = rows,
+        };
+    }
+
+    fn view(t: *const Tiles, p: Plane, i: usize, dx: usize, dy: usize) Plane {
+        const w = t.width / dx;
+        const h = t.height / dy;
+        const x = (i % t.columns) * w;
+        const y = (i / t.columns) * h;
+        return .{
+            .samples = p.samples[y * p.stride + x ..],
+            .width = @min(w, p.width - x),
+            .height = @min(h, p.height - y),
+            .stride = p.stride,
+            .depth = p.depth,
+        };
+    }
+
+    /// The first tile supplies the shared VPS, SPS and PPS.
+    pub fn first(t: *const Tiles, allocator: std.mem.Allocator) ![]u8 {
+        var s = Stream{ .allocator = allocator };
+        errdefer s.bytes.deinit(allocator);
+        try headers(&s, t.pic.y.depth, t.width, t.height, t.coded, t.options);
+        try t.slice(&s, 0);
+        return s.bytes.toOwnedSlice(allocator);
+    }
+
+    /// Append an independent IDR directly to the destination. The caller
+    /// replaces the four-byte Annex B start code with the NAL length.
+    pub fn appendIdr(t: *const Tiles, allocator: std.mem.Allocator, out: *std.ArrayList(u8), i: usize) !void {
+        var s = Stream{ .allocator = allocator, .bytes = out.* };
+        defer out.* = s.bytes;
+        try t.slice(&s, i);
+    }
+
+    fn slice(t: *const Tiles, s: *Stream, i: usize) !void {
+        std.debug.assert(i < t.columns * t.rows);
+        const l = t.coded;
+        const pic = Picture{
+            .y = t.view(t.pic.y, i, 1, 1),
+            .cb = if (t.pic.cb) |p| t.view(p, i, l.dx, l.dy) else null,
+            .cr = if (t.pic.cr) |p| t.view(p, i, l.dx, l.dy) else null,
+        };
+        try sliceHeader(s);
+        var e = Encoder{ .a = .{ .stream = s }, .c = cabac.IntraContexts.init(26), .pic = pic, .layout = l };
+        try e.picture();
+    }
+};
+
 /// Encode one planar picture to an owned Annex B VPS/SPS/PPS/IDR stream.
 /// Samples are read only. Free the returned slice with the supplied allocator.
 pub fn encodeLossless(allocator: std.mem.Allocator, pic: Picture, options: Options) ![]u8 {
-    const l = try layout(pic);
-    var s = Stream{ .allocator = allocator };
-    errdefer s.bytes.deinit(allocator);
-    try headers(&s, pic.y, l, options);
-    var e = Encoder{ .a = .{ .stream = &s }, .c = cabac.IntraContexts.init(26), .pic = pic, .layout = l };
-    try e.picture();
-    return s.bytes.toOwnedSlice(allocator);
+    const tiles = try Tiles.init(pic, options, pic.y.width, pic.y.height);
+    return tiles.first(allocator);
 }

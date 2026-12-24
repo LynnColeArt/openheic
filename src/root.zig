@@ -4,6 +4,7 @@ pub const muxHevc = writer.muxHevc;
 pub const EncodeOptions = writer.Options;
 pub const MuxOptions = writer.MuxOptions;
 pub const DepthImage = writer.DepthImage;
+pub const TileSize = writer.TileSize;
 pub const depth = @import("depth.zig");
 pub const hevc = @import("hevc.zig");
 const std = @import("std");
@@ -29,6 +30,7 @@ pub const Upsampling = @import("color.zig").Upsampling;
 pub const decode = image.decode;
 pub const decodeItem = image.decodeItem;
 pub const depthItem = image.depthItem;
+pub const alphaItem = image.alphaItem;
 pub const decodePlanes = image.decodePlanes;
 pub const PlanarImage = image.PlanarImage;
 

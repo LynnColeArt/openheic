@@ -33,19 +33,29 @@ fn compare(img: *const c.heif_image, channel: c.heif_channel, expected: heic.hev
     }
 }
 
-fn roundTrip(bits: u32, full: bool) !void {
+fn roundTrip(bits: u32, full: bool, tiled: bool) !void {
     // Deliberately include YCbCr combinations outside the RGB gamut.
     // Even a visually plausible RGB intermediate will lose these samples.
-    var samples: [384]u16 = undefined;
+    const w = 130;
+    const h = 98;
+    const n = w * h;
+    var samples: [n * 3 / 2]u16 = undefined;
     const peak = (@as(u16, 1) << @intCast(bits)) - 1;
     for (&samples, 0..) |*v, i| v.* = @as(u16, @truncate(i * 197 + 23)) & peak;
-    const y = heic.hevc.Plane{ .samples = samples[0..256], .width = 16, .height = 16, .stride = 16, .depth = bits };
-    const cb = heic.hevc.Plane{ .samples = samples[256..320], .width = 8, .height = 8, .stride = 8, .depth = bits };
+    const y = heic.hevc.Plane{ .samples = samples[0..n], .width = w, .height = h, .stride = w, .depth = bits };
+    const cb = heic.hevc.Plane{ .samples = samples[n..][0 .. n / 4], .width = w / 2, .height = h / 2, .stride = w / 2, .depth = bits };
     var cr = cb;
-    cr.samples = samples[320..];
+    cr.samples = samples[n + n / 4 ..];
+    var mask: [n]u16 = undefined;
+    for (&mask, y.samples) |*v, luma| v.* = peak - luma;
+    var alpha = y;
+    alpha.samples = &mask;
+    const tile: ?heic.TileSize = if (tiled) .{ .width = 64, .height = 64 } else null;
     const bytes = try heic.encode(t.allocator, .{ .y = y, .cb = cb, .cr = cr }, .{
+        .tile_size = tile,
+        .alpha = alpha,
         .color = .{ .full_range = full, .primaries = 1, .transfer = 1, .matrix = if (full) 6 else 1 },
-        .depth = .{ .plane = y, .representation = try heic.depth.Representation.initNonlinear(0.5, 2, &.{ 21, 5 }) },
+        .depth = .{ .plane = y, .tile_size = tile, .representation = try heic.depth.Representation.initNonlinear(0.5, 2, &.{ 21, 5 }) },
     });
     defer t.allocator.free(bytes);
     const ctx = c.heif_context_alloc() orelse return error.OutOfMemory;
@@ -65,6 +75,9 @@ fn roundTrip(bits: u32, full: bool) !void {
     try compare(img.?, c.heif_channel_Cb, cb);
     try compare(img.?, c.heif_channel_Cr, cr);
 
+    try t.expect(c.heif_image_handle_has_alpha_channel(handle) != 0);
+    try compare(img.?, c.heif_channel_Alpha, alpha);
+
     var id: c.heif_item_id = undefined;
     try t.expectEqual(1, c.heif_image_handle_get_list_of_depth_image_IDs(handle, &id, 1));
     var depth: ?*c.heif_image_handle = null;
@@ -76,11 +89,13 @@ fn roundTrip(bits: u32, full: bool) !void {
     try compare(map.?, c.heif_channel_Y, y);
 }
 
-test "libheif preserves native YCbCr and nonlinear depth codes" {
+test "libheif preserves YCbCr, alpha and nonlinear depth with and without grids" {
     try check(c.heif_init(null));
     defer c.heif_deinit();
     for ([_]u32{ 8, 10, 12 }) |bits| {
-        try roundTrip(bits, true);
-        try roundTrip(bits, false);
+        for ([_]bool{ false, true }) |tiled| {
+            try roundTrip(bits, true, tiled);
+            try roundTrip(bits, false, tiled);
+        }
     }
 }

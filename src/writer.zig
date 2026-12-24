@@ -1,4 +1,4 @@
-//! Single-picture HEIF with a primary hvc1 and optional auxiliary depth.
+//! HEIF still images with optional grids, straight alpha and depth.
 //! All offsets are measured in the final file, never in Annex B input.
 const std = @import("std");
 const hevc = @import("hevc.zig");
@@ -7,9 +7,13 @@ const Color = @import("color.zig").Color;
 const sei = @import("depth_sei.zig");
 const Allocator = std.mem.Allocator;
 
+const Tiles = @import("hevc/encode.zig").Tiles;
+pub const TileSize = @import("heif.zig").Dimensions;
+
 pub const DepthImage = struct {
     /// Stored codes. The representation describes them without remapping.
     plane: hevc.Plane,
+    tile_size: ?TileSize = null,
     representation: ?sei.Representation = null,
     /// Optional uncompressed RDF/XML describing this auxiliary item.
     xmp: ?[]const u8 = null,
@@ -18,6 +22,10 @@ pub const DepthImage = struct {
 pub const Options = struct {
     color: Color = .{ .full_range = true },
     icc_profile: ?[]const u8 = null,
+    /// Maximum visible tile dimensions. Alpha follows the primary grid.
+    tile_size: ?TileSize = null,
+    /// Straight opacity from zero (transparent) to the plane maximum.
+    alpha: ?hevc.Plane = null,
     depth: ?DepthImage = null,
 };
 
@@ -25,28 +33,14 @@ pub const MuxOptions = struct {
     /// Defaults to the primary SPS video usability information.
     color: ?Color = null,
     icc_profile: ?[]const u8 = null,
+    /// Single monochrome Annex B picture with the primary dimensions.
+    alpha: ?[]const u8 = null,
     depth: ?struct {
         annex_b: []const u8,
         representation: ?sei.Representation = null,
         xmp: ?[]const u8 = null,
     } = null,
 };
-
-/// Encode losslessly and return a complete file owned by the caller.
-pub fn encode(a: Allocator, primary: hevc.Picture, opts: Options) ![]u8 {
-    const main = try hevc.encodeLossless(a, primary, .{
-        .full_range = opts.color.full_range,
-        .chroma_location = opts.color.chroma_location,
-    });
-    defer a.free(main);
-    const aux = if (opts.depth) |d| try hevc.encodeLossless(a, .{ .y = d.plane, .cb = null, .cr = null }, .{}) else null;
-    defer if (aux) |data| a.free(data);
-    return muxHevc(a, main, .{
-        .color = opts.color,
-        .icc_profile = opts.icc_profile,
-        .depth = if (opts.depth) |d| .{ .annex_b = aux.?, .representation = d.representation, .xmp = d.xmp } else null,
-    });
-}
 
 const Coded = struct {
     sets: [3][]const u8,
@@ -161,34 +155,157 @@ const Boxes = struct {
     }
 };
 
-fn properties(b: *Boxes, images: []const Coded, color: Color, icc: ?[]const u8, nal: ?[]const u8) !void {
+const Role = enum { primary, alpha, depth };
+
+// A layer occupies a contiguous run of item IDs. For a grid the first
+// item is the descriptor, followed by hidden hvc1 items in raster order.
+// All tiles share a single parameter set and property association list.
+const Layer = struct {
+    role: Role,
+    id: usize,
+    first: Coded,
+    owned: ?[]u8 = null,
+    grid: ?Tiles = null,
+
+    fn count(l: *const Layer) usize {
+        return if (l.grid) |g| 1 + g.rows * g.columns else 1;
+    }
+    fn size(l: *const Layer) TileSize {
+        if (l.grid) |g| return .{ .width = @intCast(g.pic.y.width), .height = @intCast(g.pic.y.height) };
+        return .{ .width = l.first.width, .height = l.first.height };
+    }
+};
+
+const Plan = struct {
+    a: Allocator,
+    layers: [3]Layer = undefined,
+    len: usize = 0,
+    items: usize = 0,
+
+    fn deinit(p: *Plan) void {
+        for (p.layers[0..p.len]) |l| if (l.owned) |data| p.a.free(data);
+    }
+
+    fn add(p: *Plan, role: Role, bytes: []const u8, grid: ?Tiles) !void {
+        const l = Layer{ .role = role, .id = p.items + 1, .first = try Coded.parse(bytes), .grid = grid };
+        if (role != .primary and l.first.chroma != 0) return error.ExpectedMonochrome;
+        if (role == .alpha and !std.meta.eql(l.size(), p.layers[0].size())) return error.AlphaSizeMismatch;
+        if (p.items + l.count() > 65535) return error.TooManyItems;
+        p.layers[p.len] = l;
+        p.len += 1;
+        p.items += l.count();
+    }
+
+    fn encodeLayer(p: *Plan, role: Role, pic: hevc.Picture, tile: ?TileSize, options: hevc.EncodeOptions) !void {
+        const w = if (tile) |t| @min(t.width, pic.y.width) else pic.y.width;
+        const h = if (tile) |t| @min(t.height, pic.y.height) else pic.y.height;
+        if (tile != null and (w == 0 or h == 0)) return error.InvalidTileSize;
+        const tiles = try Tiles.init(pic, options, w, h);
+        const bytes = try tiles.first(p.a);
+        errdefer p.a.free(bytes);
+        try p.add(role, bytes, if (tiles.columns * tiles.rows > 1) tiles else null);
+        p.layers[p.len - 1].owned = bytes;
+    }
+
+    fn finish(p: *Plan, color: Color, icc: ?[]const u8, rep: ?sei.Representation, xmp: ?[]const u8) ![]u8 {
+        const first = p.layers[0].first;
+        if (color.chroma_location != first.color.chroma_location) return error.InvalidChromaLocation;
+        if (color.matrix == 0 and first.chroma != 3) return error.UnsupportedMatrix;
+        if (xmp) |xml| {
+            if (xml.len > 4 * 1024 * 1024) return error.XmpLimit;
+            _ = try @import("depth_xmp.zig").parse(xml);
+        }
+        // Depth, when present, is always the last layer.
+        const nal = if (rep) |*r| try sei.writeNal(p.a, r, p.layers[p.len - 1].first.bits) else null;
+        defer if (nal) |unit| p.a.free(unit);
+        return container(p, color, icc, nal, xmp);
+    }
+};
+
+fn mono(y: hevc.Plane) hevc.Picture {
+    return .{ .y = y, .cb = null, .cr = null };
+}
+
+/// Encode losslessly and return a complete file owned by the caller.
+pub fn encode(a: Allocator, primary: hevc.Picture, opts: Options) ![]u8 {
+    var p = Plan{ .a = a };
+    defer p.deinit();
+    try p.encodeLayer(.primary, primary, opts.tile_size, .{ .full_range = opts.color.full_range, .chroma_location = opts.color.chroma_location });
+    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{});
+    if (opts.depth) |d| {
+        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{});
+        return p.finish(opts.color, opts.icc_profile, d.representation, d.xmp);
+    }
+    return p.finish(opts.color, opts.icc_profile, null, null);
+}
+
+/// Package one VPS/SPS/PPS/IDR Annex B stream per item without transcoding.
+pub fn muxHevc(a: Allocator, primary: []const u8, opts: MuxOptions) ![]u8 {
+    var p = Plan{ .a = a };
+    try p.add(.primary, primary, null);
+    const color = opts.color orelse p.layers[0].first.color;
+    if (opts.alpha) |bytes| try p.add(.alpha, bytes, null);
+    if (opts.depth) |d| {
+        try p.add(.depth, d.annex_b, null);
+        return p.finish(color, opts.icc_profile, d.representation, d.xmp);
+    }
+    return p.finish(color, opts.icc_profile, null, null);
+}
+
+const Associations = struct {
+    indices: [5]u8 = undefined,
+    len: u8 = 0,
+
+    fn add(entry: *Associations, index: u8) void {
+        entry.indices[entry.len] = index;
+        entry.len += 1;
+    }
+    fn write(entry: *const Associations, b: *Boxes, id: usize) !void {
+        try b.int(u16, id);
+        try b.int(u8, entry.len);
+        try b.put(entry.indices[0..entry.len]);
+    }
+};
+
+fn ispe(b: *Boxes, size: TileSize) !void {
+    const box = try b.full("ispe");
+    try b.int(u32, size.width);
+    try b.int(u32, size.height);
+    try b.end(box);
+}
+
+fn properties(b: *Boxes, layers: []const Layer, color: Color, icc: ?[]const u8, nal: ?[]const u8) !void {
     const iprp = try b.begin("iprp");
     const ipco = try b.begin("ipco");
-    // Property indices are one-based across the entire ipco. Record each
-    // association at emission time so optional properties shift later IDs.
-    var entries: [2]std.ArrayList(u8) = .{ .empty, .empty };
-    var storage: [2][5]u8 = undefined;
+    var entries = [_]Associations{.{}} ** 3;
+    var children = [_]Associations{.{}} ** 3;
     var index: u8 = 0;
-    for (images, 0..) |*pic, i| {
-        const entry = &entries[i];
-        entry.* = .initBuffer(&storage[i]);
-        const ispe = try b.full("ispe");
-        try b.int(u32, pic.width);
-        try b.int(u32, pic.height);
-        try b.end(ispe);
+    var count: usize = 0;
+    for (layers, 0..) |*l, i| {
+        count += l.count();
+        const pic = &l.first;
+        const root = &entries[i];
+        const coded = if (l.grid != null) &children[i] else root;
+        try ispe(b, l.size());
         index += 1;
-        entry.appendAssumeCapacity(index);
+        root.add(index);
+        if (l.grid != null) {
+            try ispe(b, .{ .width = pic.width, .height = pic.height });
+            index += 1;
+            coded.add(index);
+        }
         const pixi = try b.full("pixi");
         const channels: usize = if (pic.chroma == 0) 1 else 3;
         try b.int(u8, channels);
         for (0..channels) |_| try b.int(u8, pic.bits);
         try b.end(pixi);
         index += 1;
-        entry.appendAssumeCapacity(index);
+        root.add(index);
+        if (l.grid != null) coded.add(index);
         try pic.config(b);
         index += 1;
-        entry.appendAssumeCapacity(index | 0x80);
-        if (i == 0) {
+        coded.add(index | 0x80);
+        if (l.role == .primary) {
             const colr = try b.begin("colr");
             try b.put("nclx");
             try b.int(u16, color.primaries);
@@ -197,7 +314,8 @@ fn properties(b: *Boxes, images: []const Coded, color: Color, icc: ?[]const u8, 
             try b.int(u8, if (color.full_range) 128 else 0);
             try b.end(colr);
             index += 1;
-            entry.appendAssumeCapacity(index);
+            root.add(index);
+            if (l.grid != null) coded.add(index);
             if (icc) |profile| {
                 if (profile.len == 0) return error.InvalidColorProperty;
                 const prof = try b.begin("colr");
@@ -205,34 +323,83 @@ fn properties(b: *Boxes, images: []const Coded, color: Color, icc: ?[]const u8, 
                 try b.put(profile);
                 try b.end(prof);
                 index += 1;
-                entry.appendAssumeCapacity(index);
+                root.add(index);
             }
         } else {
             const aux = try b.full("auxC");
-            try b.put("urn:mpeg:hevc:2015:auxid:2\x00");
-            if (nal) |unit| {
-                try b.int(u32, 4 + unit.len);
-                try b.int(u32, unit.len);
-                try b.put(unit);
+            if (l.role == .alpha) {
+                try b.put("urn:mpeg:hevc:2015:auxid:1\x00");
+            } else {
+                try b.put("urn:mpeg:hevc:2015:auxid:2\x00");
+                if (nal) |unit| {
+                    try b.int(u32, 4 + unit.len);
+                    try b.int(u32, unit.len);
+                    try b.put(unit);
+                }
             }
             try b.end(aux);
             index += 1;
-            entry.appendAssumeCapacity(index | 0x80);
+            root.add(index | 0x80);
         }
     }
     try b.end(ipco);
     const ipma = try b.full("ipma");
-    try b.int(u32, images.len);
-    for (entries[0..images.len], 0..) |entry, i| {
-        try b.int(u16, i + 1);
-        try b.int(u8, entry.items.len);
-        try b.put(entry.items);
+    try b.int(u32, count);
+    for (layers, 0..) |*l, i| {
+        try entries[i].write(b, l.id);
+        for (1..l.count()) |j| try children[i].write(b, l.id + j);
     }
     try b.end(ipma);
     try b.end(iprp);
 }
 
-fn container(a: Allocator, images: []const Coded, color: Color, icc: ?[]const u8, nal: ?[]const u8, xmp: ?[]const u8) ![]u8 {
+fn info(b: *Boxes, id: usize, kind: *const [4]u8, hidden: bool) !void {
+    const entry = try b.begin("infe");
+    try b.int(u32, 0x02000000 | @as(usize, @intFromBool(hidden)));
+    try b.int(u16, id);
+    try b.int(u16, 0);
+    try b.put(kind);
+    try b.int(u8, 0);
+    if (std.mem.eql(u8, kind, "mime")) try b.put("application/rdf+xml\x00");
+    try b.end(entry);
+}
+
+// Version 0 iloc, a single extent per item. Advance through the fixed
+// records in the same order in which the payloads are written.
+const Locations = struct {
+    next: usize,
+    fn record(loc: *Locations, b: *Boxes, start: usize) !void {
+        try b.patch(loc.next, start);
+        try b.patch(loc.next + 4, b.data.items.len - start);
+        loc.next += 14;
+    }
+};
+
+fn descriptor(b: *Boxes, l: *const Layer, g: *const Tiles) !void {
+    const size = l.size();
+    const wide = size.width > 65535 or size.height > 65535;
+    try b.int(u16, @intFromBool(wide)); // version 0 and field_length flag
+    try b.int(u8, g.rows - 1);
+    try b.int(u8, g.columns - 1);
+    if (wide) {
+        try b.int(u32, size.width);
+        try b.int(u32, size.height);
+    } else {
+        try b.int(u16, size.width);
+        try b.int(u16, size.height);
+    }
+}
+
+fn writeFrame(b: *Boxes, loc: *Locations, data: []const u8) !void {
+    const start = b.data.items.len;
+    try b.int(u32, data.len);
+    try b.put(data);
+    try loc.record(b, start);
+}
+
+fn container(plan: *const Plan, color: Color, icc: ?[]const u8, nal: ?[]const u8, xmp: ?[]const u8) ![]u8 {
+    const a = plan.a;
+    const layers = plan.layers[0..plan.len];
     var b = Boxes{ .a = a };
     errdefer b.data.deinit(a);
     const ftyp = try b.begin("ftyp");
@@ -247,69 +414,68 @@ fn container(a: Allocator, images: []const Coded, color: Color, icc: ?[]const u8
     const pitm = try b.full("pitm");
     try b.int(u16, 1);
     try b.end(pitm);
-    const count = images.len + @as(usize, @intFromBool(xmp != null));
+    const count = plan.items + @as(usize, @intFromBool(xmp != null));
+    if (count > 65535) return error.TooManyItems;
     const iinf = try b.full("iinf");
     try b.int(u16, count);
-    for (0..count) |i| {
-        const entry = try b.begin("infe");
-        try b.int(u32, if (i == 1) 0x02000001 else 0x02000000); // v2, depth hidden
-        try b.int(u16, i + 1);
-        try b.int(u16, 0);
-        try b.put(if (i < images.len) "hvc1\x00" else "mime\x00application/rdf+xml\x00");
-        try b.end(entry);
+    for (layers) |*l| {
+        try info(&b, l.id, if (l.grid != null) "grid" else "hvc1", l.role != .primary);
+        for (1..l.count()) |j| try info(&b, l.id + j, "hvc1", true);
     }
+    if (xmp != null) try info(&b, count, "mime", false);
     try b.end(iinf);
     const iloc = try b.full("iloc");
     try b.int(u16, 0x4400);
     try b.int(u16, count);
-    var locations: [3]usize = undefined;
+    var loc = Locations{ .next = b.data.items.len + 6 };
     for (0..count) |i| {
         try b.int(u16, i + 1);
         try b.int(u16, 0);
         try b.int(u16, 1);
-        locations[i] = b.data.items.len;
         try b.int(u32, 0);
         try b.int(u32, 0);
     }
     try b.end(iloc);
-    if (images.len == 2) {
+    if (count > 1) {
         const refs = try b.full("iref");
-        try b.reference("auxl", 2, 1);
-        if (xmp != null) try b.reference("cdsc", 3, 2);
+        for (layers) |*l| {
+            if (l.role != .primary) try b.reference("auxl", @intCast(l.id), 1);
+            if (l.role == .depth and xmp != null) try b.reference("cdsc", @intCast(count), @intCast(l.id));
+            if (l.grid != null) {
+                const dimg = try b.begin("dimg");
+                try b.int(u16, l.id);
+                try b.int(u16, l.count() - 1);
+                for (1..l.count()) |j| try b.int(u16, l.id + j);
+                try b.end(dimg);
+            }
+        }
         try b.end(refs);
     }
-    try properties(&b, images, color, icc, nal);
+    try properties(&b, layers, color, icc, nal);
     try b.end(meta);
     const mdat = try b.begin("mdat");
-    for (0..count) |i| {
+    for (layers) |*l| {
+        if (l.grid) |*g| {
+            const start = b.data.items.len;
+            try descriptor(&b, l, g);
+            try loc.record(&b, start);
+        }
+        try writeFrame(&b, &loc, l.first.frame);
+        if (l.grid) |*g| {
+            for (1..g.columns * g.rows) |i| {
+                const start = b.data.items.len;
+                try g.appendIdr(a, &b.data, i);
+                if (b.data.items.len > std.math.maxInt(u32)) return error.FileTooLarge;
+                try b.patch(start, b.data.items.len - start - 4);
+                try loc.record(&b, start);
+            }
+        }
+    }
+    if (xmp) |xml| {
         const start = b.data.items.len;
-        if (i < images.len) {
-            const frame = images[i].frame;
-            try b.int(u32, frame.len);
-            try b.put(frame);
-        } else try b.put(xmp.?);
-        try b.patch(locations[i], start);
-        try b.patch(locations[i] + 4, b.data.items.len - start);
+        try b.put(xml);
+        try loc.record(&b, start);
     }
     try b.end(mdat);
     return b.data.toOwnedSlice(a);
-}
-
-/// Package one VPS/SPS/PPS/IDR Annex B stream per item without transcoding.
-pub fn muxHevc(a: Allocator, primary: []const u8, opts: MuxOptions) ![]u8 {
-    var images: [2]Coded = undefined;
-    images[0] = try Coded.parse(primary);
-    const color = opts.color orelse images[0].color;
-    if (color.chroma_location != images[0].color.chroma_location) return error.InvalidChromaLocation;
-    if (color.matrix == 0 and images[0].chroma != 3) return error.UnsupportedMatrix;
-    const d = opts.depth orelse return container(a, images[0..1], color, opts.icc_profile, null, null);
-    images[1] = try Coded.parse(d.annex_b);
-    if (images[1].chroma != 0) return error.ExpectedMonochrome;
-    if (d.xmp) |xml| {
-        if (xml.len > 4 * 1024 * 1024) return error.XmpLimit;
-        _ = try @import("depth_xmp.zig").parse(xml);
-    }
-    const nal = if (d.representation) |*r| try sei.writeNal(a, r, images[1].bits) else null;
-    defer if (nal) |unit| a.free(unit);
-    return container(a, &images, color, opts.icc_profile, nal, d.xmp);
 }

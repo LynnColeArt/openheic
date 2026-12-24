@@ -1,9 +1,9 @@
 # openheic
 
 A native Zig library for HEIC still images. Decode a primary image to packed
-RGB or RGBA, write lossless HEIC with optional depth, or inspect the HEIF
-container without decoding pixels. Use Zig 0.16.0 and import the `openheic`
-module. The library needs no libc or external dependencies.
+RGB or RGBA, write lossless HEIC with optional grids, alpha and depth,
+or inspect the HEIF container without decoding pixels. Use Zig 0.16.0
+and import the `openheic` module. The library needs no libc or external dependencies.
 
 ## Decode an image
 
@@ -82,8 +82,48 @@ in that order. The muxer reads the headers and assumes valid slice data.
 It defaults to the primary stream's color information.
 
 Output is a still image (`heix`, compatible with `mif1`) with 32-bit
-box sizes and item offsets. The writer supports one primary and at most
-one auxiliary depth image. It does not generate grids or alpha items.
+box sizes and item offsets. The primary image can have one alpha image
+and one depth image, independently or together.
+
+### Encode a tile grid with alpha
+
+```zig
+pub fn writeTiled(
+    allocator: std.mem.Allocator,
+    picture: heic.hevc.Picture,
+    opacity: heic.hevc.Plane,
+    depth: heic.DepthImage,
+) ![]u8 {
+    return heic.encode(allocator, picture, .{
+        .tile_size = .{ .width = 512, .height = 512 },
+        .alpha = opacity,
+        .depth = depth,
+    });
+}
+```
+
+Supply straight (unassociated) color and a full-resolution opacity plane.
+Zero is transparent and the maximum code is opaque. The encoder preserves
+the color samples even under fully transparent pixels. Omit `.tile_size`
+for a single picture, or omit `.alpha` when only tiling is needed.
+For existing streams, `muxHevc` accepts a single monochrome Annex B
+picture in `.alpha` with the primary dimensions.
+
+The tile size is an upper bound in luma samples. An image that fits in
+one tile stays a single `hvc1` item. Otherwise the writer creates a
+`grid` with hidden, equal-sized tiles in row-major order. It replicates
+the right and bottom edges and records the original canvas dimensions.
+Alpha follows the primary grid. Set `.depth.tile_size` independently
+to tile the depth map. Calibration belongs to the assembled depth image.
+
+- Tile boundaries must align with chroma samples. Use even widths for
+  4:2:2 and even widths and heights for 4:2:0.
+- Each coded tile supports visible dimensions up to 65,528 per axis.
+  Each grid supports up to 256 rows and 256 columns. The whole file
+  supports 65,535 items, including descriptors, tiles and metadata.
+- Use `heic.alphaItem(&file, file.primary_id)` and `decodePlanes` to read
+  the original opacity codes. RGBA decoding scales them to the requested
+  output precision.
 
 ### Checking lossless output with libheif
 
@@ -102,7 +142,8 @@ Request the original colorspace and chroma format. Respect each plane's
 byte stride when comparing samples.
 
 The optional [interop test](tools/libheif_test.zig) checks full and limited
-range 4:2:0 with nonlinear depth at 8, 10 and 12 bits. It requires libheif
+range 4:2:0 with alpha and nonlinear depth at 8, 10 and 12 bits, both
+with and without grids. It requires libheif
 1.23.7 headers and a matching library with an HEVC decoder. Set `prefix`
 to that installation's root and run from the repository root.
 
