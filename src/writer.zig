@@ -21,7 +21,7 @@ pub const DepthImage = struct {
 
 pub const Options = struct {
     search: hevc.Search = .fast,
-    /// Full search threads including the caller. 0 selects automatically, 1 runs serially.
+    /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
     compression: hevc.Compression = .lossless,
     chroma_qp_offset: i8 = 0,

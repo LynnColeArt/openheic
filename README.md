@@ -254,6 +254,18 @@ chroma choices together. For 8×8 coding units the encoder uses at most
 four threads for color and runs monochrome trials on the caller. Larger
 units can use the entire pool.
 
+Within a picture or tile, the caller adjusts how many workers it wakes
+separately for 8×8, 16×16 and 32×32 units. It checks four parallel
+searches at a time. A search counts as overloaded if at least half
+the requested workers arrive after the queue empties or if the caller
+spends more than half the elapsed time waiting for results. Two or
+more such searches halve the worker budget, while four clear searches
+add one worker up to the limit. The last worker stays active if it
+joined any of the four searches in time. After falling back to serial
+search, the caller tries one worker again on the eighth unit of that
+size. These decisions affect scheduling only. The pool stays allocated
+until the picture or tile finishes.
+
 The caller publishes one job per parallel coding unit and wakes the
 group once. Workers claim result slots and copy the immutable reference
 samples outside the unit while the caller searches its own directions.

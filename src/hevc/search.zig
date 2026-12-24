@@ -646,6 +646,54 @@ const Result = struct {
     }
 };
 
+// Caller-owned feedback for a single CU size. A short window filters
+// isolated preemptions. Back off quickly and probe upward one worker
+// at a time. No observation affects candidate order or pruning rules.
+const Schedule = struct {
+    limit: usize,
+    target: usize,
+    samples: u8 = 0,
+    slow: u8 = 0,
+    participated: bool = false,
+
+    fn init(limit: usize) Schedule {
+        return .{ .limit = limit, .target = limit };
+    }
+
+    fn budget(self: *Schedule) usize {
+        if (self.target == 0 and self.limit != 0) {
+            // Even a serial fallback must periodically test availability.
+            self.samples += 1;
+            if (self.samples == 8) {
+                self.samples = 0;
+                self.target = 1;
+            }
+        }
+        return self.target;
+    }
+
+    fn observe(self: *Schedule, joined: usize, elapsed: i96, waiting: i96) void {
+        self.participated = self.participated or joined != 0;
+        // One late helper is common on short jobs. Only count pressure
+        // when at least half miss the work or the wait exceeds the search.
+        const missed = 2 * joined <= self.target;
+        const stalled = elapsed > 0 and waiting > @divTrunc(elapsed, 2);
+        self.samples += 1;
+        if (missed or stalled) self.slow += 1;
+        if (self.samples < 4) return;
+
+        if (self.slow >= 2) {
+            // Keep the last helper if it ever arrived in time.
+            self.target = @max(self.target / 2, @intFromBool(self.participated));
+        } else if (self.slow == 0 and self.target < self.limit) {
+            self.target += 1;
+        }
+        self.samples = 0;
+        self.slow = 0;
+        self.participated = false;
+    }
+};
+
 // A positive count offers result slots in descending order. The caller
 // closes admission once the direction queue runs dry. A late wake can
 // only claim a currently open slot, never a pointer to a retired job.
@@ -655,24 +703,38 @@ const Pool = struct {
     workers: []Worker = &.{},
     job: *Job = undefined,
     region: Region = undefined,
+    schedules: [3]Schedule = undefined,
     available: std.atomic.Value(u32) = .init(0),
 
     const stopping = std.math.maxInt(u32);
 
+    fn initSchedules(p: *Pool) void {
+        for (&p.schedules, [_]usize{ 8, 16, 32 }) |*schedule, side| {
+            schedule.* = Schedule.init(@min(threadLimit(side, p.parent.fmt) - 1, p.workers.len));
+        }
+    }
+
     fn search(p: *Pool, job: *Job, r: Region) !?Result {
         const s = p.parent;
-        const count = @min(threadLimit(r.size, s.fmt) - 1, p.workers.len);
+        const schedule = &p.schedules[r.log() - 3];
+        const count = schedule.budget();
         if (count == 0) return s.evaluate(job, r, false);
 
+        const start = std.Io.Clock.awake.now(p.io);
         p.submit(job, r, count);
         const local = s.evaluate(job, r, true);
         // Drain every claimed slot before propagating any trial error.
+        const drained = std.Io.Clock.awake.now(p.io);
         const completed = p.finish(count);
+        const end = std.Io.Clock.awake.now(p.io);
+        var joined: usize = 0;
         var result = try local;
         for (completed) |*slot| {
+            joined += @intFromBool(slot.joined);
             const candidate = (try slot.result) orelse continue;
             if (result == null or candidate.before(result.?, s.lambda)) result = candidate;
         }
+        schedule.observe(joined, start.durationTo(end).nanoseconds, drained.durationTo(end).nanoseconds);
         return result;
     }
 
@@ -722,6 +784,7 @@ const Worker = struct {
     // Completion slots are indexed by claim, independent of which
     // thread owns the private search scratch below.
     done: std.Io.Event = .unset,
+    joined: bool = undefined,
     result: std.mem.Allocator.Error!?Result = undefined,
     search: Search,
     caches: []BlockCache = undefined,
@@ -731,7 +794,8 @@ const Worker = struct {
         while (pool.claim()) |slot| {
             // A worker may arrive after all 35 directions were claimed.
             const job = pool.job;
-            slot.result = if (job.next.load(.monotonic) < 35)
+            slot.joined = job.next.load(.monotonic) < 35;
+            slot.result = if (slot.joined)
                 w.search.evaluate(job, w.prepare(pool.parent, pool.region), true)
             else
                 null;
@@ -840,7 +904,7 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
     }
     const caches = try search.attachCaches(stream.allocator);
     defer stream.allocator.free(caches);
-    // Use the threaded backend only for futex waits and wakes. No I/O
+    // Use the threaded backend for timing and futexes. No I/O
     // pool, signal handler installation or shared allocator is required.
     var events: std.Io.Threaded = .init_single_threaded;
     const workers = try stream.allocator.alloc(Worker, threadCount(threads, l) - 1);
@@ -851,7 +915,10 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
         if (!try worker.start(&pool, stream.allocator)) break;
         pool.workers = workers[0 .. i + 1];
     }
-    if (pool.workers.len != 0) search.pool = &pool;
+    if (pool.workers.len != 0) {
+        pool.initSchedules();
+        search.pool = &pool;
+    }
     // Split context crosses CTU rows. The luma MPM above a CTU is DC.
     var above: [8192]u8 = @splat(0);
     var y: usize = 0;
@@ -1194,4 +1261,51 @@ test "pool closes unclaimed slots and reuses completed slots" {
         try std.testing.expectEqual(0, pool.available.load(.monotonic));
         for (completed) |*slot| try std.testing.expect(!slot.done.isSet());
     }
+}
+
+test "worker budget filters jitter and recovers within the configured limit" {
+    var schedule = Schedule.init(6);
+    for (0..4) |i| schedule.observe(5, 90, if (i == 0) 60 else 45);
+    try std.testing.expectEqual(6, schedule.budget());
+    for (0..4) |i| schedule.observe(6, 90, if (i % 2 == 0) 46 else 0);
+    try std.testing.expectEqual(3, schedule.budget());
+    for (4..7) |n| {
+        for (0..4) |_| schedule.observe(n - 1, 90, 0);
+        try std.testing.expectEqual(n, schedule.budget());
+    }
+    for (0..4) |_| schedule.observe(6, 0, 0);
+    try std.testing.expectEqual(6, schedule.budget());
+    // Slow completion alone need not force serial execution.
+    var last = Schedule.init(1);
+    for (0..4) |i| last.observe(@intFromBool(i == 0), 90, 60);
+    try std.testing.expectEqual(1, last.budget());
+
+    var disabled = Schedule.init(0);
+    for (0..16) |_| try std.testing.expectEqual(0, disabled.budget());
+}
+
+test "missed wakes fall back to serial and probe again without changing the winning trial" {
+    var fixture = TestBlock{};
+    var s = fixture.init(8, 1);
+    for (&fixture.src) |*samples| for (samples, 0..) |*v, i| {
+        v.* = @intCast((i * 17) % 256);
+    };
+    const r = Region{ .x = 0, .y = 0, .size = 8 };
+    const start = Trial{ .a = .{ .range = 510 }, .c = Contexts.init(26) };
+    var serial = try Job.init(&s, r, start, 1, 1);
+    const expected = (try s.evaluate(&serial, r, false)).?;
+
+    // Publish slots without starting any threads. Every wake is missed.
+    var workers: [6]Worker = undefined;
+    var io: std.Io.Threaded = .init_single_threaded;
+    var pool = Pool{ .io = io.io(), .parent = &s, .workers = &workers };
+    pool.initSchedules();
+    for (0..16) |i| {
+        var job = try Job.init(&s, r, start, 1, 1);
+        const actual = (try pool.search(&job, r)).?;
+        try std.testing.expectEqualDeep(expected, actual);
+        try std.testing.expectEqual(i < 8 or i == 15, job.next.load(.monotonic) != 0);
+    }
+    try std.testing.expectEqual(6, pool.schedules[1].budget());
+    try std.testing.expectEqual(6, pool.schedules[2].budget());
 }

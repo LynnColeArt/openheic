@@ -240,3 +240,38 @@ always ran first, so this scaling estimate is sensitive to load changes.
 The faster second run showed a small seven-thread regression. The results
 suggest the queue helps under contention, with no consistent improvement
 on a lightly loaded host. The default thread limit remains unchanged.
+
+## Adaptive RDO worker scheduling
+
+Compared the fixed worker budgets in `0203f84` with per-size feedback
+on the same 160×160 pug crop (RGB8, 4:2:0, QP 26, full search). Each
+ReleaseFast run alternated version order over seven pairs per thread
+limit. Every HEIC was checked against the baseline serial output.
+Values below are medians of paired baseline/adaptive elapsed time
+ratios. Values above 1 mean faster encoding with feedback enabled.
+
+Linux CPU affinity was unrestricted, restricted to two CPUs, or
+restricted to one CPU. The shared run used four CPUs with a second
+encoder running on two of them. Both versions received the same
+thread requests. The host had other active jobs. Explicit limits above
+the CPU count let us exercise delayed worker starts and preemption.
+Automatic selection still caps the pool at the available CPU count.
+
+| CPU affinity | Four requested | Seven requested |
+|---|---:|---:|
+| Unrestricted | 1.021× | 0.990× |
+| Two CPUs | 1.012× | 0.998× |
+| One CPU | 1.039× | 0.980× |
+| Four CPUs with a competing encoder | 0.931× | 0.960× |
+
+A separate instrumented run counted the background result slots offered
+over six encodes per setting with seven threads requested. The fixed
+scheduler offered 1,950 per encode. Median offers fell to 1,524 with
+unrestricted affinity, 803.5 on two CPUs and 703.5 on one CPU. This
+measures how much work the caller invites workers to take. It does
+not measure actual thread wakeups, CPU time or energy consumption.
+
+The controller reduced worker requests without a consistent elapsed-time
+gain on this crop. Both thread limits regressed in the competing-encoder
+run. Small changes should be interpreted cautiously given the shared
+host and sample size.

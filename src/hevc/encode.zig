@@ -29,7 +29,7 @@ pub const Search = enum {
 
 pub const Options = struct {
     search: Search = .fast,
-    /// Full search threads including the caller. 0 selects automatically, 1 runs serially.
+    /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
     compression: Compression = .lossless,
     /// Applied to both chroma planes before HEVC chroma QP mapping.
