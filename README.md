@@ -161,18 +161,24 @@ depth. Auxiliary samples remain lossless.
 - `.full` recursively compares 32×32, 16×16 and 8×8 coding units.
   Partial units split at the coded picture boundary. Within each candidate
   the encoder ranks planar, DC and all 33 angular luma modes using one
-  transform. With that direction fixed, it compares each luma transform
-  with four independently optimized children down to 4×4. A single coding
-  unit can mix transform sizes. The encoder then tests all five chroma
-  choices on the selected tree and scores the complete coding unit.
+  transform. With that luma direction fixed, it searches a separate
+  transform tree for each of the five chroma choices. At each node it
+  compares a single transform with four independently optimized children
+  using the combined cost of Y, Cb and Cr. Detail in either chroma plane
+  can trigger a split even on flat luma. Monochrome uses one luma tree.
   Subsampled chroma stops splitting at 4×4, with paired blocks for 4:2:2.
 
-Full search minimizes `D + λR`. Distortion is squared reconstruction
-error before deblocking. Rate is estimated from CABAC interval changes
+Full search minimizes `D + λR`. Distortion sums squared reconstruction
+errors before deblocking, with equal weight per visible sample at each
+plane’s native resolution. Rate is estimated from CABAC interval changes
 with a private copy of the current context models. The estimate excludes
 byte alignment and emulation prevention. The encoder evaluates the four
 children in coding order, so later children can predict from earlier
-reconstructions. Only the winning partition reaches the output stream.
+reconstructions. While choosing children, the search assumes both parent
+chroma flags are set when their values are still unknown. If either plane
+has no coded coefficients, it recalculates the subtree rate with the
+actual flags before comparing the split and unsplit costs. Only the
+winning partition reaches the output stream.
 
 For lossy pictures, `λ = 0.57 × 2^((QP − 12)/3 + 2 × (bit_depth − 8))`.
 Lossless candidates have zero distortion, so only rate matters.
