@@ -7,6 +7,7 @@ const xmp = @import("depth_xmp.zig");
 const Plane = @import("hevc.zig").Plane;
 pub const Apple = xmp.Apple;
 pub const Representation = sei.Representation;
+pub const Linearizer = sei.Linearizer;
 
 pub const Scale = union(enum) {
     automatic,
@@ -38,20 +39,28 @@ pub const Calibration = struct {
                 if ((code[0] != 'h' and code[0] != 'f') or !std.mem.eql(u8, code[1..], suffix)) return error.UnsupportedRepresentation;
             }
             const r = try a.range(peak);
-            return Converter.init(bits, r.low, r.high, r.min, r.max, if (kind == .disparity) 1 else null);
+            var cv = try Converter.init(bits, r.low, r.high, r.min, r.max, if (kind == .disparity) 1 else null);
+            if (c.representation) |rep| {
+                if (rep.kind == .nonlinear) {
+                    if (kind != .disparity or a.int_min.? != 0 or a.int_max.? != peak) return error.InvalidCalibration;
+                    cv.curve = try rep.linearizer(bits);
+                }
+            }
+            return cv;
         }
         const r = c.representation orelse return error.MissingCalibration;
         const high: f64 = @floatFromInt(peak);
         switch (r.kind) {
-            .nonlinear => return error.UnsupportedRepresentation,
-            .disparity => {
+            .nonlinear, .disparity => {
                 if (scale != .stereo) return error.MissingCalibration;
                 const s = scale.stereo;
                 if (!positive(s.focal_px) or !positive(s.baseline_m) or !std.math.isFinite(s.offset_px)) return error.InvalidCalibration;
                 const lo = r.d_min orelse return error.MissingCalibration;
                 const hi = r.d_max orelse return error.MissingCalibration;
                 if (!(lo < hi)) return error.InvalidCalibration;
-                return Converter.init(bits, 0, high, lo - s.offset_px, hi - s.offset_px, s.focal_px * s.baseline_m);
+                var cv = try Converter.init(bits, 0, high, lo - s.offset_px, hi - s.offset_px, s.focal_px * s.baseline_m);
+                if (r.kind == .nonlinear) cv.curve = try r.linearizer(bits);
+                return cv;
             },
             .linear_z, .inverse_z => {
                 if (scale != .meters_per_z) return error.MissingCalibration;
@@ -73,6 +82,7 @@ pub const Converter = struct {
     base: f64,
     step: f64,
     numerator: ?f64,
+    curve: ?Linearizer = null,
 
     fn init(bits: u32, low: f64, high: f64, a: f64, b: f64, num: ?f64) !Converter {
         if (num) |n| if (!positive(n)) return error.InvalidCalibration;
@@ -82,7 +92,8 @@ pub const Converter = struct {
 
     /// Null denotes an invalid code or a nonpositive/nonfinite distance.
     pub fn meters(c: Converter, code: u16) ?f64 {
-        const x: f64 = @floatFromInt(code);
+        const linear = if (c.curve) |*curve| curve.code(code) orelse return null else code;
+        const x: f64 = @floatFromInt(linear);
         if (x < c.low or x > c.high) return null;
         const v = c.base + (x - c.low) * c.step;
         if (!positive(v)) return null;

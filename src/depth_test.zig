@@ -106,3 +106,87 @@ test "HEVC variable precision disparity and truncated subtype" {
     try t.expectEqual(4.3828125, r.d_max.?);
     for (1..bytes.len) |i| try t.expectError(error.Truncated, sei.parse(bytes[0..i]));
 }
+
+// Type 3, view 0, disparity 0.5..2, two interior deviations (21, 5).
+const nonlinear = "\x00\x00\x00\x10\x00\x00\x00\x0c\x4e\x01\xb1\x07\x32\x47\x80\x20\x01\x05\x8d\x80";
+
+test "nonlinear SEI maps to uniform disparity before stereo and normalized depth conversion" {
+    const r = (try sei.parse(nonlinear)).?;
+    try t.expectEqual(.nonlinear, r.kind);
+    try t.expectEqualSlices(u16, &.{ 21, 5 }, r.model[0..r.model_len]);
+    const curve = try r.linearizer(8);
+    // Knots (0,0), (64,106), (165,175), (255,255).
+    try t.expectEqual(0, curve.code(0).?);
+    try t.expectEqual(27, curve.code(16).?);
+    try t.expectEqual(106, curve.code(64).?);
+    try t.expectEqual(175, curve.code(165).?);
+    try t.expectEqual(255, curve.code(255).?);
+    try t.expect(curve.disparity(256) == null);
+    var cal = depth.Calibration{ .representation = r };
+    try t.expectError(error.MissingCalibration, cal.converter(8, .automatic));
+    const stereo = try cal.converter(8, .{ .stereo = .{ .focal_px = 100, .baseline_m = 0.02, .offset_px = 0.5 } });
+    try t.expect(stereo.meters(0) == null);
+    try t.expectApproxEqAbs(340.0 / 106.0, stereo.meters(64).?, 1e-14);
+    cal.apple = .{ .kind = .disparity, .accuracy = .absolute, .int_min = 0, .int_max = 255, .float_min = 0.5, .float_max = 2 };
+    const cv = try cal.converter(8, .automatic);
+    var codes: [256]u16 = undefined;
+    for (&codes, 0..) |*v, i| v.* = @intCast(i);
+    var z: [256]f64 = undefined;
+    try cv.writeMeters(.{ .width = 16, .height = 16, .stride = 16, .samples = &codes, .depth = 8 }, &z);
+    for (codes, z) |code, meters| {
+        const x: f64 = @floatFromInt(code);
+        const linear = @round(if (x <= 64) 106 * x / 64 else if (x <= 165) 106 + 69 * (x - 64) / 101 else 175 + 80 * (x - 165) / 90);
+        const d = 0.5 + linear / 170;
+        try t.expectApproxEqAbs(d, curve.disparity(code).?, 1e-14);
+        try t.expectApproxEqAbs(1 / d, meters, 1e-14);
+    }
+    cal.apple.?.accuracy = .relative;
+    try t.expectError(error.RelativeDepth, cal.converter(8, .automatic));
+}
+
+// Independent forward fill of the table in H.274 §8.22.2, equation 55.
+fn compareTable(bits: u32, dev: []const u16) !void {
+    var rep = depth.Representation{ .kind = .nonlinear, .model_len = @intCast(dev.len) };
+    @memcpy(rep.model[0..dev.len], dev);
+    const curve = try rep.linearizer(bits);
+    var table: [65536]u16 = undefined;
+    const peak: i64 = (@as(i64, 1) << @intCast(bits)) - 1;
+    const segments: i64 = @intCast(dev.len + 1);
+    for (0..dev.len + 1) |k| {
+        const i: i64 = @intCast(k);
+        const a = @divFloor(i * peak, segments);
+        const b = @divFloor((i + 1) * peak, segments);
+        const u: i64 = if (k == 0) 0 else dev[k - 1];
+        const v: i64 = if (k == dev.len) 0 else dev[k];
+        const left = a - u;
+        const right = b - v;
+        var x: i64 = @max(left, 0);
+        while (x <= right) : (x += 1) {
+            const sum = (a + u) * (right - x) + (b + v) * (x - left);
+            const y = @round(@as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(right - left)));
+            table[@intCast(x)] = @intFromFloat(@min(y, @as(f64, @floatFromInt(peak))));
+        }
+    }
+    for (table[0..@intCast(peak + 1)], 0..) |expected, x| try t.expectEqual(expected, curve.code(@intCast(x)).?);
+}
+
+test "compact nonlinear curve matches a forward LUT including overlap, clipping and 64 segments" {
+    try compareTable(8, &.{0});
+    try compareTable(8, &.{ 3, 140, 20, 40 });
+    try compareTable(10, &.{ 65535, 5, 300 });
+    try compareTable(12, &.{ 101, 14, 890, 65, 7 });
+    try compareTable(16, &(@as([63]u16, @splat(777))));
+    try compareTable(16, &.{65535});
+}
+
+test "nonlinear metadata requires valid interior nodes" {
+    var rep = depth.Representation{ .kind = .nonlinear };
+    try t.expectError(error.InvalidCalibration, rep.linearizer(8));
+    rep.model_len = 1;
+    rep.model[0] = 127;
+    try t.expectError(error.InvalidCalibration, rep.linearizer(8));
+    try t.expectError(error.InvalidBitDepth, rep.linearizer(17));
+    var malformed = nonlinear.*;
+    malformed[18] = 0;
+    try t.expectError(error.Truncated, sei.parse(&malformed));
+}

@@ -97,11 +97,11 @@ with NaN for invalid samples. No registration or lens correction is applied.
   reference size, pixel size and eight-term lens distortion arrays when
   present. The parser accepts scalar attributes and elements and RDF
   sequences. DTDs and entity expansion are unsupported.
-- `.automatic` linearly restores Apple values and requires absolute accuracy.
+- `.automatic` restores Apple values and requires absolute accuracy.
   Depth is already in meters. Normalized disparity is in inverse meters,
   so Z = 1 / disparity. For relative photos, `error.RelativeDepth` prevents
-  metric output. Use `try apple.value(code)` to recover the nominal value
-  for effects. See [AVDepthData](https://developer.apple.com/documentation/avfoundation/avdepthdata)
+  metric output. Use `try apple.value(linear_code)` to recover the nominal
+  value for effects after any nonlinear mapping. See [AVDepthData](https://developer.apple.com/documentation/avfoundation/avdepthdata)
   and [accuracy](https://developer.apple.com/documentation/avfoundation/avdepthdata/accuracy).
 - `cal.representation` reads HEVC depth representation SEI in `auxC`.
   Without Apple metadata, linear and inverse Z need an explicit scale
@@ -110,8 +110,19 @@ with NaN for invalid samples. No registration or lens correction is applied.
   .offset_px = d0 } }`. Use primary-image pixel units for focal length and
   zero-disparity offset (default 0). Z = fx × b / (disparity − d0).
   The library never infers a baseline from camera pose. Missing scale or
-  range returns `error.MissingCalibration`. Nonlinear disparity conversion
-  is unsupported. See [ITU-T H.274 §8.22](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.274-202309-S%21%21PDF-E&lang=e&type=items#page=97).
+  range returns `error.MissingCalibration`.
+- For nonlinear disparity (type 3), both `meters` and `writeMeters` apply
+  the piecewise linear mapping before scaling disparity. Apple metadata
+  must describe full-range disparity for this combination. The curve uses
+  at most 64 segments with integer rounding and clipping. See [ITU-T H.274 §8.22](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.274-202309-S%21%21PDF-E&lang=e&type=items#page=97).
+
+To recover disparity without a metric calibration, prepare the curve once
+with `const curve = try rep.linearizer(y.depth)`, where `rep` is the unwrapped
+`cal.representation`. For either linear or nonlinear disparity,
+`curve.code(sample)` gives a uniformly quantized code at the original bit
+depth, and `curve.disparity(sample)` gives the value in the HEVC disparity
+range. Both take the original sample. Missing range endpoints prevent
+disparity scaling but still allow code recovery.
 
 ## Inspect a file
 

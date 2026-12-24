@@ -11,6 +11,77 @@ pub const Representation = struct {
     d_min: ?f64 = null,
     d_max: ?f64 = null,
     reference_view: ?u32 = null,
+    /// Interior deviations in transmission order. The two endpoints are implicit.
+    model_len: u6 = 0,
+    model: [63]u16 = @splat(0),
+
+    /// Prepare the H.274 §8.22.2 transfer curve once per depth image.
+    pub fn linearizer(r: *const Representation, bits: u32) !Linearizer {
+        if (bits == 0 or bits > 16) return error.InvalidBitDepth;
+        const peak: u16 = @intCast((@as(u32, 1) << @intCast(bits)) - 1);
+        var curve = Linearizer{ .peak = peak, .min = r.d_min, .max = r.d_max };
+        if (r.kind == .disparity) return curve;
+        if (r.kind != .nonlinear) return error.UnsupportedRepresentation;
+        if (r.model_len == 0) return error.InvalidCalibration;
+
+        const count = @as(u32, r.model_len) + 1;
+        var x: i32 = 0;
+        var y: i32 = 0;
+        for (1..count + 1) |i| {
+            const pos: i32 = @intCast((@as(u32, peak) * @as(u32, @intCast(i))) / count);
+            const dev: i32 = if (i == count) 0 else r.model[i - 1];
+            const next_x = pos - dev;
+            const next_y = pos + dev;
+            if (next_x == x and x >= 0) return error.InvalidCalibration;
+            if (next_x > x and next_x >= 0) {
+                // The specification fills the LUT in order. Later segments
+                // overwrite earlier ones wherever their input ranges overlap.
+                while (curve.len != 0 and curve.segments[curve.len - 1].x >= x) curve.len -= 1;
+                curve.segments[curve.len] = .{ .x = x, .y = y, .dx = next_x - x, .dy = next_y - y };
+                curve.len += 1;
+            }
+            x = next_x;
+            y = next_y;
+        }
+        return curve;
+    }
+};
+
+/// Compact equivalent of DepthLUT. No heap allocation or per-pixel floating
+/// point interpolation is needed to recover a uniformly quantized code.
+pub const Linearizer = struct {
+    const Segment = struct { x: i32, y: i32, dx: i32, dy: i32 };
+    peak: u16,
+    min: ?f64,
+    max: ?f64,
+    segments: [64]Segment = undefined,
+    len: usize = 0,
+
+    pub fn code(self: *const Linearizer, sample: u16) ?u16 {
+        if (sample > self.peak) return null;
+        if (self.len == 0) return sample;
+        var lo: usize = 0;
+        var hi = self.len;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (self.segments[mid].x <= sample) lo = mid else hi = mid;
+        }
+        const s = self.segments[lo];
+        // The interpolated ordinate is nonnegative, even on descending
+        // segments. Round the complete rational value, then saturate.
+        const numerator = @as(i64, s.y) * s.dx + @as(i64, sample - s.x) * s.dy;
+        const value = @divFloor(numerator + @divFloor(s.dx, 2), s.dx);
+        return @intCast(std.math.clamp(value, 0, self.peak));
+    }
+
+    /// Disparity in the signalled DMin..DMax range, without a metric scale.
+    pub fn disparity(self: *const Linearizer, sample: u16) ?f64 {
+        const v = self.code(sample) orelse return null;
+        const a = self.min orelse return null;
+        const b = self.max orelse return null;
+        if (!(a < b) or !std.math.isFinite(b - a)) return null;
+        return a + (b - a) * (@as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(self.peak)));
+    }
 };
 
 fn number(b: *Bits) !?f64 {
@@ -35,7 +106,8 @@ fn representation(b: *Bits) !Representation {
     if (flags & 1 != 0) r.d_max = try number(b);
     if (r.kind == .nonlinear) {
         const count = try b.ue(62) + 1;
-        for (0..count) |_| _ = try b.ue(65535);
+        r.model_len = @intCast(count);
+        for (r.model[0..count]) |*dev| dev.* = @intCast(try b.ue(65535));
     }
     if (b.left != 0 and (!try b.flag() or try b.read(b.left) != 0)) return error.InvalidTrailingBits;
     return r;
