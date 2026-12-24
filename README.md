@@ -188,6 +188,13 @@ entire prediction perimeter match. Each trial still computes its own
 CABAC rate. The cache uses about 280 KiB for color or 26 KiB for
 monochrome per search thread, independent of image dimensions.
 
+A shared 2 KiB table maps the CABAC probability state, bin polarity
+and range class to an exact interval update. The low range bits still
+participate in every MPS subtraction. Coefficient coding uses shared
+scan offsets and significance context indices. The arithmetic writer
+groups each Rice remainder into one bypass operation, and rate trials
+count the same bins without emitting bytes.
+
 The mode search covers every legal pair for the encoder’s 2N×2N
 prediction units. Tree decisions are local. Each child commits its best
 partition before the next child is evaluated, so this does not enumerate

@@ -89,11 +89,21 @@ pub const Arithmetic = struct {
     }
 
     fn normalize(a: *Arithmetic) !void {
-        while (a.range < 256) {
-            a.range <<= 1;
-            a.low <<= 1;
-            a.width += 1;
-            if (a.width == 17) try a.drain();
+        if (a.range >= 256) return;
+        // At most seven shifts, hence at most one byte boundary. Drain
+        // exactly where the bit-at-a-time coder would resolve the carry.
+        const n = @clz(a.range) - 7;
+        a.range <<= @intCast(n);
+        const room = 17 - a.width;
+        if (n >= room) {
+            a.low <<= room;
+            a.width = 17;
+            try a.drain();
+            a.low <<= n - room;
+            a.width += n - room;
+        } else {
+            a.low <<= n;
+            a.width += n;
         }
     }
 
@@ -115,12 +125,13 @@ pub const Arithmetic = struct {
 
     // The interval width is constant for bypass bins, so a group of k
     // bins updates low in one step: low * 2^k + range * group.
-    pub fn bypassBits(a: *Arithmetic, value: u32, count: u5) !void {
+    pub fn bypassBits(a: *Arithmetic, value: u32, count: u6) !void {
+        std.debug.assert(count <= 32);
         var left = count;
         while (left != 0) {
-            const n = @min(left, 17 - a.width);
+            const n: u5 = @intCast(@min(left, 17 - a.width));
             left -= n;
-            const group = (value >> left) & ((@as(u32, 1) << n) - 1);
+            const group = (value >> @intCast(left)) & ((@as(u32, 1) << n) - 1);
             a.low = (a.low << n) + group * a.range;
             a.width += n;
             if (a.width == 17) try a.drain();
@@ -160,21 +171,38 @@ pub const Rate = struct {
         break :blk table;
     };
 
+    // In each range class the MPS interval is range - LPS and the LPS
+    // interval is constant. Encode these affine maps in 2 KiB.
+    const intervals = blk: {
+        @setEvalBranchQuota(10000);
+        const Map = struct { keep: u16, offset: u16 };
+        var table: [128][4]Map = undefined;
+        for (&table, 0..) |*row, i| {
+            const ctx = Context{ .state = @truncate(i), .mps = false };
+            for (row, 0..) |*entry, j| {
+                const lps = ctx.lpsRange(@intCast(256 + 64 * j));
+                entry.* = if (i < 64) .{ .keep = 511, .offset = 0 -% lps } else .{ .keep = 0, .offset = lps };
+            }
+        }
+        break :blk table;
+    };
+
     pub fn decision(a: *Rate, c: *Context, value: bool) error{}!void {
-        const lps = c.lpsRange(a.range);
-        const rare = c.mps != value;
         const index: u7 = @bitCast(c.*);
+        // XOR turns the packed MPS bit into the LPS indicator.
+        const row = index ^ (@as(u7, @intFromBool(value)) << 6);
+        const map = intervals[row][(a.range >> 6) & 3];
         c.* = transitions[@intFromBool(value)][index];
-        a.range = if (rare) lps else a.range - lps;
-        const n = @clz(a.range) - 7;
-        a.range <<= @intCast(n);
+        const width = (a.range & map.keep) +% map.offset;
+        const n = @clz(width) - 7;
+        a.range = width << @intCast(n);
         a.shifts += n;
     }
 
     pub fn bypass(a: *Rate, _: bool) error{}!void {
         a.shifts += 1;
     }
-    pub fn bypassBits(a: *Rate, _: u32, count: u5) error{}!void {
+    pub fn bypassBits(a: *Rate, _: u32, count: u6) error{}!void {
         a.shifts += count;
     }
 
@@ -215,13 +243,25 @@ test "rate simulation tracks arithmetic normalization, pending bytes and context
     }
 }
 
-test "trial transitions match every CABAC probability state and bin" {
+test "trial transitions match every CABAC interval, probability state and bin" {
     for (0..128) |i| for ([_]bool{ false, true }) |bin| {
-        var ctx: Context = @bitCast(@as(u7, @intCast(i)));
-        var ref = ctx;
-        ref.update(ref.mps != bin);
-        var rate = Rate{ .range = 510 };
-        try rate.decision(&ctx, bin);
-        try std.testing.expectEqual(ref, ctx);
+        const initial: Context = @bitCast(@as(u7, @intCast(i)));
+        const rare = initial.mps != bin;
+        var expected = initial;
+        expected.update(rare);
+        for (256..512) |r| {
+            const range: u16 = @intCast(r);
+            const lps = initial.lpsRange(range);
+            var width = if (rare) lps else range - lps;
+            var shifts: u32 = 0;
+            while (width < 256) : (shifts += 1) width *= 2;
+
+            var ctx = initial;
+            var rate = Rate{ .range = range };
+            try rate.decision(&ctx, bin);
+            try std.testing.expectEqual(expected, ctx);
+            try std.testing.expectEqual(width, rate.range);
+            try std.testing.expectEqual(shifts, rate.shifts);
+        }
     };
 }

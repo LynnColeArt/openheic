@@ -101,7 +101,7 @@ fn remainder(d: *Decoder, rice: u5) !u32 {
     return (@as(u32, 2) << rice) + (@as(u32, 1) << k) + try d.bypassBits(k);
 }
 
-fn levels(d: *Decoder, c: *Contexts, positions: []const usize, local: []const Point, origin: usize, stride: usize, set: usize, hide: bool, out: []i16) !bool {
+fn levels(d: *Decoder, c: *Contexts, positions: []const usize, offsets: *const [16]u8, origin: usize, set: usize, hide: bool, out: []i16) !bool {
     var magnitude = [_]u32{1} ** 16;
     var first: ?usize = null;
     var state: usize = 1;
@@ -128,9 +128,8 @@ fn levels(d: *Decoder, c: *Contexts, positions: []const usize, local: []const Po
         sum += abs;
         const negative = if (i == count) sum & 1 != 0 else (signs >> @intCast(count - 1 - i)) & 1 != 0;
         if (abs == 32768 and !negative) return error.InvalidCoefficient;
-        const p = local[pos];
         const value: i32 = @intCast(abs);
-        out[origin + p.y * stride + p.x] = @intCast(if (negative) -value else value);
+        out[origin + offsets[pos]] = @intCast(if (negative) -value else value);
     }
     return state == 0;
 }
@@ -153,7 +152,7 @@ pub fn decode(d: *Decoder, c: *Contexts, log: u32, chroma: bool, mode: u8, hide:
     const x = if (order == .vertical) b else a;
     const y = if (order == .vertical) a else b;
     const groups = orderTable(log - 2, order);
-    const local = orderTable(2, order);
+    const table = &Scan.tables[log - 2][@intFromBool(chroma)][@intFromEnum(order)];
     const stride = @as(usize, 1) << @intCast(log);
     const last = rank(stride / 4, order, x / 4, y / 4);
     const end = rank(4, order, x % 4, y % 4);
@@ -168,13 +167,14 @@ pub fn decode(d: *Decoder, c: *Contexts, log: u32, chroma: bool, mode: u8, hide:
         const group_ctx = @as(usize, if (chroma) 2 else 0) + @as(usize, @intFromBool(adjacent != 0));
         if (i != last and i != 0 and !try d.decision(&c.significant_group[group_ctx])) continue;
         marked[g.y][g.x] = true;
+        const ids = &table.contexts[@intFromBool(i != 0)][adjacent];
         var positions: [16]usize = undefined;
         var count: usize = 0;
         var j = if (i == last) end + 1 else 16;
         while (j != 0) {
             j -= 1;
             const inferred = (i == last and j == end) or (i != 0 and j == 0 and count == 0);
-            if (inferred or try d.decision(&c.significant[significance(log, chroma, order, adjacent, i, local[j])])) {
+            if (inferred or try d.decision(&c.significant[ids[j]])) {
                 positions[count] = j;
                 count += 1;
             }
@@ -182,22 +182,21 @@ pub fn decode(d: *Decoder, c: *Contexts, log: u32, chroma: bool, mode: u8, hide:
         if (count == 0) continue;
         const base: usize = if (chroma) 4 else if (i != 0) 2 else 0;
         const set = base + @as(usize, @intFromBool(previous_large));
-        previous_large = try levels(d, c, positions[0..count], local, 4 * (g.y * stride + g.x), stride, set, hide, out);
+        previous_large = try levels(d, c, positions[0..count], &table.offsets, 4 * (g.y * stride + g.x), set, hide, out);
     }
 }
 
 fn writeRemainder(a: anytype, v: u32, rice: u5) !void {
     const q = v >> rice;
-    if (q < 3) {
-        for (0..q) |_| try a.bypass(true);
-        try a.bypass(false);
-        return a.bypassBits(v, rice);
-    }
-    const tail = v - (@as(u32, 2) << rice);
-    const k: u5 = @intCast(31 - @clz(tail));
-    for (0..3 + k - rice) |_| try a.bypass(true);
-    try a.bypass(false);
-    try a.bypassBits(tail, k);
+    // Emit the unary prefix, terminating zero and suffix in one group.
+    // The longest i16 remainder fits exactly in 32 bins.
+    const tail = if (q < 3) v else v - (@as(u32, 2) << rice);
+    const k: u5 = if (q < 3) rice else @intCast(31 - @clz(tail));
+    const ones: u5 = if (q < 3) @intCast(q) else 3 + k - rice;
+    const count = @as(u6, ones) + 1 + k;
+    const mask = (@as(u32, 1) << k) - 1;
+    const bits = (~@as(u32, 1) << k) | (tail & mask);
+    try a.bypassBits(bits, count);
 }
 
 fn writeLevels(a: anytype, c: *Contexts, values: []const i16, set: usize) !bool {
@@ -216,6 +215,7 @@ fn writeLevels(a: anytype, c: *Contexts, values: []const i16, set: usize) !bool 
     var signs: u32 = 0;
     for (values[0..n]) |v| signs = (signs << 1) | @intFromBool(v < 0);
     try a.bypassBits(signs, @intCast(n));
+    if (first == null and n <= 8) return false;
     var rice: u5 = 0;
     for (values[0..n], 0..) |v, i| {
         const magnitude = @abs(v);
@@ -237,12 +237,41 @@ fn writePrefix(a: anytype, ctx: *[18]cabac.Context, log: u32, chroma: bool, pos:
     return bits;
 }
 
+// Group-local addresses and context ids depend on the scan and the
+// neighboring group flags, never on the coefficient magnitudes.
+const Scan = struct {
+    offsets: [16]u8,
+    contexts: [2][4][16]u8,
+
+    const tables = blk: {
+        @setEvalBranchQuota(50000);
+        var result: [4][2][3]Scan = undefined;
+        for (&result, 2..) |*size, log| {
+            for (size, 0..) |*plane, chroma| {
+                for (plane, 0..) |*table, direction| {
+                    const order: Order = @enumFromInt(direction);
+                    for (scan(4, order), 0..) |p, j| {
+                        table.offsets[j] = @intCast((p.y << log) + p.x);
+                        for (&table.contexts, 0..) |*set, group| {
+                            for (set, 0..) |*ids, neighbors| {
+                                ids[j] = @intCast(significance(log, chroma != 0, order, neighbors, group, p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        break :blk result;
+    };
+};
+
 /// Encode a nonempty coefficient block. Only the last group and the
 /// origin group have implicit group flags, even when the latter is empty.
 pub fn encode(a: anytype, c: *Contexts, log: u32, chroma: bool, mode: u8, coeff: []const i16) !void {
     const order = scanOrder(mode);
     const groups = orderTable(log - 2, order);
     const local = orderTable(2, order);
+    const table = &Scan.tables[log - 2][@intFromBool(chroma)][@intFromEnum(order)];
     const stride = @as(usize, 1) << @intCast(log);
     var marked = [_][9]bool{@splat(false)} ** 9;
     var previous_large = false;
@@ -254,8 +283,7 @@ pub fn encode(a: anytype, c: *Contexts, log: u32, chroma: bool, mode: u8, coeff:
         const origin = 4 * (g.y * stride + g.x);
         var end: usize = 16;
         while (end != 0) : (end -= 1) {
-            const p = local[end - 1];
-            if (coeff[origin + p.y * stride + p.x] != 0) break;
+            if (coeff[origin + table.offsets[end - 1]] != 0) break;
         }
         const adjacent = @as(usize, @intFromBool(marked[g.y][g.x + 1])) + 2 * @as(usize, @intFromBool(marked[g.y + 1][g.x]));
         const last = !found;
@@ -277,22 +305,114 @@ pub fn encode(a: anytype, c: *Contexts, log: u32, chroma: bool, mode: u8, coeff:
             if (end == 0) continue;
         }
         marked[g.y][g.x] = true;
+        const ids = &table.contexts[@intFromBool(i != 0)][adjacent];
         var values: [16]i16 = undefined;
         var count: usize = 0;
-        var j = if (last) end else 16;
+        var j: usize = 16;
+        // The last coefficient is known significant. In other non-origin
+        // groups the DC flag is implicit only when it is the sole nonzero.
+        if (last) {
+            j = end - 1;
+            values[0] = coeff[origin + table.offsets[j]];
+            count = 1;
+        }
+        const infer_dc = i != 0 and end == 1;
         while (j != 0) {
             j -= 1;
-            const p = local[j];
-            const v = coeff[origin + p.y * stride + p.x];
-            const inferred = (last and j + 1 == end) or (i != 0 and j == 0 and count == 0);
-            if (!inferred) try a.decision(&c.significant[significance(log, chroma, order, adjacent, i, p)], v != 0);
-            if (v != 0) {
-                values[count] = v;
-                count += 1;
-            }
+            const v = coeff[origin + table.offsets[j]];
+            if (j != 0 or !infer_dc) try a.decision(&c.significant[ids[j]], v != 0);
+            // Compact significant levels without branching on the bin.
+            values[count] = v;
+            count += @intFromBool(v != 0);
         }
         if (count == 0) continue;
         const base: usize = if (chroma) 4 else if (i != 0) 2 else 0;
         previous_large = try writeLevels(a, c, values[0..count], base + @as(usize, @intFromBool(previous_large)));
     }
+}
+
+test "grouped bypass codes match unary and Rice bins for all i16 remainders" {
+    const Bins = struct {
+        bits: u64 = 0,
+        count: u32 = 0,
+
+        fn bypass(self: *@This(), bit: bool) !void {
+            try self.bypassBits(@intFromBool(bit), 1);
+        }
+
+        fn bypassBits(self: *@This(), value: u32, n: u6) !void {
+            self.bits = (self.bits << n) | (value & ((@as(u64, 1) << n) - 1));
+            self.count += n;
+        }
+    };
+    for (0..5) |r| {
+        const rice: u5 = @intCast(r);
+        for (0..32768) |m| {
+            const v: u32 = @intCast(m);
+            var expected = Bins{};
+            var suffix = v;
+            var k = rice;
+            // Each unary one consumes the current bucket. After the
+            // first three buckets the suffix grows by one bit per bucket.
+            var unary: usize = 0;
+            while (suffix >= @as(u32, 1) << k) {
+                try expected.bypass(true);
+                suffix -= @as(u32, 1) << k;
+                unary += 1;
+                if (unary > 3) k += 1;
+            }
+            try expected.bypass(false);
+            try expected.bypassBits(suffix, k);
+            var actual = Bins{};
+            try writeRemainder(&actual, v, rice);
+            try @import("std").testing.expectEqual(expected, actual);
+        }
+    }
+}
+
+test "residual trials and arithmetic coding agree across scans and group boundaries" {
+    const std = @import("std");
+    const write = @import("write.zig");
+    const t = std.testing;
+    var rand = std.Random.DefaultPrng.init(238);
+    for ([_]u32{ 2, 3, 4, 5 }) |log| for ([_]u8{ 0, 10, 26 }) |mode| for ([_]bool{ false, true }) |chroma| {
+        const n = @as(usize, 1) << @intCast(log);
+        var data: [1024]i16 = undefined;
+        const coeff = data[0 .. n * n];
+        for (0..4) |pattern| {
+            @memset(coeff, 0);
+            switch (pattern) {
+                0 => coeff[0] = -32768,
+                1 => {
+                    // Empty origin, one DC-only group and a final AC.
+                    if (n > 4) coeff[4] = -1;
+                    coeff[coeff.len - 1] = 32767;
+                },
+                2 => for (coeff) |*v| {
+                    v.* = rand.random().intRangeAtMost(i16, -1, 1);
+                },
+                else => for (coeff) |*v| {
+                    v.* = rand.random().int(i16);
+                },
+            }
+            var stream = write.Stream{ .allocator = t.allocator };
+            defer stream.bytes.deinit(t.allocator);
+            var coder = write.Arithmetic{ .stream = &stream };
+            var trial = write.Rate{ .range = coder.range };
+            var model = Contexts.init(26);
+            var predicted = model;
+            var decoded = model;
+            try encode(&coder, &model, log, chroma, mode, coeff);
+            try encode(&trial, &predicted, log, chroma, mode, coeff);
+            try t.expectEqualDeep(model, predicted);
+            try t.expectEqual(coder.range, trial.range);
+            try coder.terminate(true);
+            var d = try Decoder.init(stream.bytes.items);
+            var actual: [1024]i16 = undefined;
+            try decode(&d, &decoded, log, chroma, mode, false, actual[0..coeff.len]);
+            try t.expect(try d.terminate());
+            try t.expectEqualDeep(model, decoded);
+            try t.expectEqualSlices(i16, coeff, actual[0..coeff.len]);
+        }
+    };
 }

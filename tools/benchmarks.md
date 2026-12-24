@@ -134,3 +134,23 @@ and serial paths when evaluating any optimization.
 1ddce96766efbfa0f6bdf634bdab26bdeff831393df8d67f4cdc7b7a7afebc67  pug.heic
 4dd7209010986a50b1049e54de47ae2188faef6d548213a9799e11fae1a317c6  200MP.heic
 ```
+
+## Follow-up on CABAC and coefficient coding
+
+After the above profile, the encoder switched to a 2 KiB interval table
+for rate trials, batched normalization and grouped remainder bins. Both
+directions now use precomputed scan offsets and significance contexts.
+
+These are median wall times over 11 paired ReleaseFast calls to
+`encodePixels` on the same shared machine. The original encoder at
+`6ecc2ab` ran first in each pair, then the optimized encoder in the same
+process. Each output was checked against the original HEIC bytes. The
+inputs were RGB8 center crops with the original row stride. Both lossy
+cases used 4:2:0 at QP 26. Compare columns within a row because crop sizes
+and host load differ from the earlier benchmark.
+
+| Input | Mode | Original ms | Optimized ms | Speedup |
+|---|---|---:|---:|---:|
+| pug 192×192 | Full, one thread | 1045.84 | 838.58 | 1.25× |
+| example 768×768 | Fast | 28.21 | 26.43 | 1.07× |
+| example 768×768 | Lossless RGB | 68.61 | 55.35 | 1.24× |
