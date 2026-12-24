@@ -2,6 +2,9 @@
 const std = @import("std");
 const Reader = @import("bmff.zig").Reader;
 const Bits = @import("hevc/bits.zig");
+pub const cabac = @import("hevc/cabac.zig");
+const slice = @import("hevc/slice.zig");
+pub const IntraSlice = slice.IntraSlice;
 const sets = @import("hevc/sets.zig");
 pub const Vps = sets.Vps;
 pub const Sps = sets.Sps;
@@ -48,11 +51,13 @@ pub const Nal = struct {
     }
 
     /// The common prefix of a coded slice, before PPS-dependent syntax.
-    pub fn slicePrefix(n: Nal) !struct { first: bool, no_output_of_prior_pics: bool, pps_id: u32 } {
-        const t = @intFromEnum(n.kind);
-        if (t > 31) return error.WrongNalType;
+    pub fn slicePrefix(n: Nal) !slice.Prefix {
         var b = try n.bits(n.kind);
-        return .{ .first = try b.flag(), .no_output_of_prior_pics = t >= 16 and t <= 23 and try b.flag(), .pps_id = try b.ue(63) };
+        return slice.prefix(&b, @intFromEnum(n.kind));
+    }
+
+    pub fn intraSlice(n: Nal, s: *const Sps, p: *const Pps) !IntraSlice {
+        return slice.parse(try n.bits(n.kind), @intFromEnum(n.kind), s, p);
     }
 };
 

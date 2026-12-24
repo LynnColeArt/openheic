@@ -2,8 +2,8 @@
 
 A native Zig library for HEIC still images. The HEIF container parser indexes
 items and locates compressed image data without copying it.
-The HEVC parser reads parameter sets and slice prefixes. Pixel decoding and
-encoding are planned.
+The HEVC module parses parameter sets and intra-slice headers and decodes
+CABAC bins. Pixel reconstruction and encoding are planned.
 
 ## Inspect a file
 
@@ -96,8 +96,43 @@ Parameter-set readers consume single-layer syntax through the RBSP trailing
 bits and return summaries. SPS dimensions include conformance cropping.
 Use `coded_width` and `coded_height` for the uncropped dimensions. The parser
 does not apply display transforms or resolve parameter-set IDs automatically.
-Multilayer, 3D and screen-content extensions are unsupported. Slice parsing
-ends after the PPS ID. SEI payloads remain opaque.
+Multilayer, 3D and screen-content extensions are unsupported. SEI payloads
+remain opaque.
+
+## Intra slices and CABAC
+
+Use the PPS ID from `nal.slicePrefix()` to select the PPS, then select the SPS
+by `pps.sps_id`. Call `try nal.intraSlice(&sps, &pps)` to check both IDs and
+read the segment header through byte alignment. Independent P and B slices
+return `error.NotIntra`. For dependent segments, `slice.independent` is null.
+The caller supplies the inherited header and context state.
+
+`slice.substreams()` returns an iterator over borrowed, escaped byte slices
+split at tile or wavefront entry points. The last part includes trailing
+syntax. Initialize a fresh `heic.hevc.cabac.Decoder` with each part. Keep
+the arithmetic registers separate from the probability models. Initialize
+`heic.hevc.cabac.IntraContexts` with the independent slice QP at slice or
+tile start. Wavefront rows may need contexts saved from the preceding row.
+
+The following example reads the first SAO type bin when luma SAO is enabled
+at the start of a picture. The first CTU has no merge candidates.
+
+```zig
+pub fn firstLumaSao(slice: *const heic.hevc.IntraSlice) !?bool {
+    if (!slice.prefix.first) return null;
+    const header = slice.independent orelse return null;
+    if (!header.sao_luma) return null;
+    var parts = slice.substreams();
+    var decoder = try heic.hevc.cabac.Decoder.init((try parts.next()).?);
+    var ctx = heic.hevc.cabac.IntraContexts.init(header.qp);
+    return try decoder.decision(&ctx.sao_type);
+}
+```
+
+Use `decision` for adaptive bins, `bypass` or `bypassBits` for equal-probability
+bins and `terminate` for termination bins. Discard the decoder on a read error.
+The caller still chooses the sequence of bins and contexts. General coding
+tree traversal, residual decoding and filtering are outside this API.
 
 ## Development
 

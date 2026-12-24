@@ -157,28 +157,27 @@ fn scalingList(b: *Bits) !void {
     }
 }
 
-// In an SPS a predicted RPS always refers to the immediately preceding set.
-fn referenceSets(b: *Bits, count: u32) !void {
-    var previous: u32 = 0;
-    for (0..count) |i| {
-        if (i != 0 and try b.flag()) {
-            try b.skip(1);
-            _ = try b.ue(32767);
-            var used: u32 = 0;
-            for (0..previous + 1) |_| {
-                if (try b.flag() or try b.flag()) used += 1;
-            }
-            if (used > 16) return error.InvalidSyntax;
-            previous = used;
-        } else {
-            const negative = try b.ue(16);
-            previous = negative + try b.ue(16 - negative);
-            for (0..previous) |_| {
-                _ = try b.ue(32767);
-                try b.skip(1);
-            }
+// A slice-local predicted set can select any earlier SPS set.
+pub fn referenceSet(b: *Bits, earlier: []const u8, local: bool) !u8 {
+    if (earlier.len != 0 and try b.flag()) {
+        const delta = if (local) try b.ue(@intCast(earlier.len - 1)) else 0;
+        const previous = earlier[earlier.len - 1 - delta];
+        try b.skip(1);
+        _ = try b.ue(32767);
+        var used: u8 = 0;
+        for (0..previous + 1) |_| {
+            if (try b.flag() or try b.flag()) used += 1;
         }
+        if (used > 16) return error.InvalidSyntax;
+        return used;
     }
+    const negative = try b.ue(16);
+    const count = negative + try b.ue(16 - negative);
+    for (0..count) |_| {
+        _ = try b.ue(32767);
+        try b.skip(1);
+    }
+    return @intCast(count);
 }
 
 pub const Sps = struct {
@@ -198,6 +197,11 @@ pub const Sps = struct {
     chroma_depth: u32 = 8,
     log2_poc_lsb: u32 = 0,
     log2_ctb_size: u32 = 0,
+    short_term_count: u32 = 0,
+    short_term_sizes: [64]u8 = @splat(0),
+    long_term_present: bool = false,
+    long_term_count: u32 = 0,
+    temporal_mvp: bool = false,
     sao: bool = false,
     strong_intra_smoothing: bool = false,
     vui: ?Vui = null,
@@ -258,12 +262,14 @@ pub fn sps(input: Bits) !Sps {
         _ = try b.ue(3);
         try b.skip(1);
     }
-    try referenceSets(&b, try b.ue(64));
-    if (try b.flag()) {
-        const count = try b.ue(32);
-        try b.skip(count * (s.log2_poc_lsb + 1));
+    s.short_term_count = try b.ue(64);
+    for (0..s.short_term_count) |i| s.short_term_sizes[i] = try referenceSet(&b, s.short_term_sizes[0..i], false);
+    s.long_term_present = try b.flag();
+    if (s.long_term_present) {
+        s.long_term_count = try b.ue(32);
+        try b.skip(s.long_term_count * (s.log2_poc_lsb + 1));
     }
-    try b.skip(1);
+    s.temporal_mvp = try b.flag();
     s.strong_intra_smoothing = try b.flag();
     if (try b.flag()) s.vui = try vui(&b, layers);
     if (try b.flag()) {
@@ -289,6 +295,7 @@ pub const Pps = struct {
     cu_qp_delta_depth: ?u32 = null,
     cb_qp_offset: i32 = 0,
     cr_qp_offset: i32 = 0,
+    chroma_qp_list: bool = false,
     slice_chroma_offsets: bool = false,
     transquant_bypass: bool = false,
     tiles: bool = false,
@@ -357,7 +364,8 @@ pub fn pps(input: Bits) !Pps {
         if (range) {
             if (p.transform_skip) _ = try b.ue(3);
             try b.skip(1);
-            if (try b.flag()) {
+            p.chroma_qp_list = try b.flag();
+            if (p.chroma_qp_list) {
                 _ = try b.ue(3);
                 const count = 1 + try b.ue(5);
                 for (0..2 * count) |_| _ = try b.se(-12, 12);
