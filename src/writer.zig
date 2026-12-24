@@ -20,6 +20,7 @@ pub const DepthImage = struct {
 };
 
 pub const Options = struct {
+    search: hevc.Search = .fast,
     compression: hevc.Compression = .lossless,
     chroma_qp_offset: i8 = 0,
     color: Color = .{ .full_range = true },
@@ -245,12 +246,13 @@ pub fn encodeCanvas(a: Allocator, primary: hevc.Picture, opts: Options, canvas: 
     try p.encodeLayer(.primary, primary, opts.tile_size, .{
         .full_range = opts.color.full_range,
         .chroma_location = opts.color.chroma_location,
+        .search = opts.search,
         .compression = opts.compression,
         .chroma_qp_offset = opts.chroma_qp_offset,
     }, canvas);
-    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{}, null);
+    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{ .search = opts.search }, null);
     if (opts.depth) |d| {
-        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{}, null);
+        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{ .search = opts.search }, null);
         return p.finish(opts.color, opts.icc_profile, d.representation, d.xmp);
     }
     return p.finish(opts.color, opts.icc_profile, null, null);

@@ -217,6 +217,7 @@ pub const Plane = reconstruction.Plane;
 pub const Picture = reconstruction.Picture;
 
 pub const EncodeOptions = @import("hevc/encode.zig").Options;
+pub const Search = @import("hevc/encode.zig").Search;
 pub const Compression = @import("hevc/encode.zig").Compression;
 pub const encodeIntra = @import("hevc/encode.zig").encodeIntra;
 pub const encodeLossless = @import("hevc/encode.zig").encodeLossless;

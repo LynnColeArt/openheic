@@ -202,3 +202,64 @@ test "quality endpoints, explicit QP, chroma saturation and invalid controls" {
     try t.expectError(error.InvalidChromaQpOffset, h.encodeIntra(t.allocator, pic, .{ .chroma_qp_offset = 1 }));
     try t.expectError(error.InvalidCompression, h.encodeLossless(t.allocator, pic, .{ .compression = .{ .qp = 0 } }));
 }
+
+test "full search mixes CU sizes and directional modes without losing samples" {
+    // A flat corner, diagonal stripes and alternating horizontal and
+    // vertical texture favor different partitions and predictors.
+    var data: [67 * 48]u16 = undefined;
+    const y = plane(&data, 64, 48, 8);
+    for (0..48) |j| for (y.row(j), 0..) |*v, i| {
+        v.* = if (i < 16 and j < 16) 128 else if (i < 32) @intCast(((i + j) % 7) * 39) else if (((i / 8 + j / 8) & 1) == 0) @intCast((i % 4) * 80) else @intCast((j % 4) * 80);
+    };
+    const pic = h.Picture{ .y = y, .cb = null, .cr = null };
+    const bytes = try h.encodeLossless(t.allocator, pic, .{ .search = .full });
+    defer t.allocator.free(bytes);
+    const fast = try h.encodeLossless(t.allocator, pic, .{ .search = .fast });
+    defer t.allocator.free(fast);
+    try t.expect(bytes.len < fast.len);
+    var stream = h.AnnexB{ .rest = bytes };
+    _ = try stream.next();
+    const s = try (try stream.next()).?.sps();
+    const p = try (try stream.next()).?.pps();
+    const sl = try (try stream.next()).?.intraSlice(&s, &p);
+    var walk = try h.intra.Traversal.init(&s, &p, &sl);
+    var ctu: h.intra.Ctu = undefined;
+    var whole = false;
+    var split = false;
+    var angular = false;
+    while (try walk.next(&ctu)) {
+        whole = whole or ctu.unit_count == 1;
+        split = split or ctu.unit_count == 4;
+        for (ctu.units[0..ctu.unit_count]) |cu| {
+            const m = cu.luma[0];
+            angular = angular or (m >= 2 and m != 10 and m != 26);
+        }
+    }
+    try t.expect(whole and split and angular);
+    var output: [64 * 48]u16 = undefined;
+    const decoded = try h.decode(t.allocator, &s, &p, &sl, &output);
+    try compare(y, decoded.visible.y);
+}
+
+test "full search is deterministic and improves rate-distortion on diagonal texture" {
+    var data: [51 * 34]u16 = undefined;
+    const y = plane(&data, 48, 34, 10);
+    for (0..y.height) |j| for (y.row(j), 0..) |*v, i| {
+        v.* = @intCast(((i + j) % 13) * 78);
+    };
+    const pic = h.Picture{ .y = y, .cb = null, .cr = null };
+    const fast = try measureLossy(pic, .{ .compression = .{ .qp = 26 }, .search = .fast }, 26, 0);
+    const opts = h.EncodeOptions{ .compression = .{ .qp = 26 }, .search = .full };
+    const full = try measureLossy(pic, opts, 26, 0);
+    try t.expect(full.len < fast.len);
+    // Measure the actual bit count and decoded distortion. A rate saving
+    // can outweigh a small increase in SSE. QP 26 at 10 bits gives λ ≈ 232.
+    const price = 232 * 8;
+    try t.expect(full.error_squared + price * full.len < fast.error_squared + price * fast.len);
+    try t.expect(full.error_squared * 10 < fast.error_squared * 11);
+    const one = try h.encodeIntra(t.allocator, pic, opts);
+    defer t.allocator.free(one);
+    const two = try h.encodeIntra(t.allocator, pic, opts);
+    defer t.allocator.free(two);
+    try t.expectEqualSlices(u8, one, two);
+}

@@ -1,4 +1,4 @@
-//! Single-IDR HEVC. Each 8x8 CU uses four 4x4 luma transform units.
+//! Single-IDR HEVC with 16x16 CTUs and 4x4 transform blocks.
 //! Lossless uses transquant bypass. Lossy prediction uses decoded neighbors.
 const transform = @import("transform.zig");
 const std = @import("std");
@@ -19,7 +19,15 @@ pub const Compression = union(enum) {
     qp: u8,
 };
 
+pub const Search = enum {
+    /// Fixed 8x8 units with DC and axial prediction.
+    fast,
+    /// Rate-distortion search of all intra directions and both CU sizes.
+    full,
+};
+
 pub const Options = struct {
+    search: Search = .fast,
     compression: Compression = .lossless,
     /// Applied to both chroma planes before HEVC chroma QP mapping.
     chroma_qp_offset: i8 = 0,
@@ -56,7 +64,7 @@ const Quantization = struct {
     }
 };
 
-const Layout = struct {
+pub const Layout = struct {
     format: u32,
     width: u32,
     height: u32,
@@ -156,7 +164,7 @@ fn headers(s: *Stream, depth: u32, width: u32, height: u32, l: Layout, opts: Opt
     try s.ue(0); // min TB 4
     try s.ue(1); // max TB 8
     try s.ue(1);
-    try s.ue(1); // intra transform hierarchy depth
+    try s.ue(if (opts.search == .full) 2 else 1); // allow 16 -> 8 -> 4
     try s.bits(0, 4); // no scaling lists, AMP, SAO or PCM
     try s.ue(0);
     try s.bits(0, 3); // long-term references, temporal MVP, smoothing
@@ -227,7 +235,7 @@ fn reference(p: Plane, history: ?History, x: usize, y: usize) i32 {
     return if (history) |h| h.at(x, y).* else sample(p, x, y);
 }
 
-const Block = struct {
+pub const Block = struct {
     diff: [16]i16,
     cost: u32,
 
@@ -283,7 +291,7 @@ const Block = struct {
     }
 };
 
-fn remainder(a: *Arithmetic, v: u32, rice: u5) !void {
+fn remainder(a: anytype, v: u32, rice: u5) !void {
     const q = v >> rice;
     if (q < 3) {
         for (0..q) |_| try a.bypass(true);
@@ -297,7 +305,7 @@ fn remainder(a: *Arithmetic, v: u32, rice: u5) !void {
     try a.bypassBits(tail, k);
 }
 
-fn prefix(a: *Arithmetic, ctx: *[18]cabac.Context, chroma: bool, pos: usize) !void {
+fn prefix(a: anytype, ctx: *[18]cabac.Context, chroma: bool, pos: usize) !void {
     const base: usize = if (chroma) 15 else 0;
     for (0..3) |i| {
         try a.decision(&ctx[base + i], pos > i);
@@ -305,7 +313,7 @@ fn prefix(a: *Arithmetic, ctx: *[18]cabac.Context, chroma: bool, pos: usize) !vo
     }
 }
 
-fn coefficients(a: *Arithmetic, c: *cabac.IntraContexts, b: *const Block, mode: u8, chroma: bool) !void {
+fn coefficients(a: anytype, c: *cabac.IntraContexts, b: *const Block, mode: u8, chroma: bool) !void {
     if (b.cost == 0) return;
     const order = residual.scanOrder(mode);
     const scan = residual.orderTable(2, order);
@@ -353,7 +361,7 @@ fn coefficients(a: *Arithmetic, c: *cabac.IntraContexts, b: *const Block, mode: 
     }
 }
 
-fn modeBits(a: *Arithmetic, c: *cabac.IntraContexts, mode: u8, left: u8, above: u8) !void {
+pub fn modeBits(a: anytype, c: *cabac.IntraContexts, mode: u8, left: u8, above: u8) !void {
     const candidates = intra.candidates(left, above);
     const idx = std.mem.indexOfScalar(u8, &candidates, mode);
     try a.decision(&c.prev_luma, idx != null);
@@ -366,6 +374,36 @@ fn modeBits(a: *Arithmetic, c: *cabac.IntraContexts, mode: u8, left: u8, above: 
         try a.bypassBits(rem, 5);
     }
 }
+
+// One 8x8 luma region and its chroma transforms. Both search paths
+// signal the same child flags, including paired 4:2:2 chroma blocks.
+pub const Group = struct {
+    blocks: [3][4]Block = undefined,
+    present: [3]bool = @splat(false),
+
+    pub fn emit(g: *const Group, a: anytype, c: *cabac.IntraContexts, fmt: u32, depth: usize, parent: [2]bool, luma: u8, chroma: u8) !void {
+        try a.decision(&c.split_transform[2], true);
+        if (fmt != 0) for (parent, 1..) |enabled, k| {
+            if (!enabled) continue;
+            if (fmt == 2) {
+                for (g.blocks[k][0..2]) |*b| try a.decision(&c.cbf_chroma[depth], b.cost != 0);
+            } else try a.decision(&c.cbf_chroma[depth], g.present[k]);
+        };
+        for (&g.blocks[0], 0..) |*b, i| {
+            if (fmt == 3) for (1..3) |k| {
+                if (g.present[k]) try a.decision(&c.cbf_chroma[depth + 1], g.blocks[k][i].cost != 0);
+            };
+            try a.decision(&c.cbf_luma[0], b.cost != 0);
+            try coefficients(a, c, b, luma, false);
+            if (fmt == 3) {
+                for (1..3) |k| try coefficients(a, c, &g.blocks[k][i], chroma, true);
+            } else if (i == 3 and fmt != 0) {
+                const n: usize = if (fmt == 2) 2 else 1;
+                for (1..3) |k| for (g.blocks[k][0..n]) |*ch| try coefficients(a, c, ch, chroma, true);
+            }
+        }
+    }
+};
 
 const Encoder = struct {
     a: Arithmetic,
@@ -411,42 +449,20 @@ const Encoder = struct {
         e.left[row] = mode;
         e.above[col] = mode;
         const fmt = e.layout.format;
-        if (fmt != 0) try a.decision(&c.chroma_mode, false); // derived mode
-        try a.decision(&c.split_transform[2], true);
-        // 4:2:2 codes two vertically stacked chroma blocks per plane.
-        // 4:4:4 instead signals child flags under each nonempty parent.
-        const n: usize = switch (fmt) {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            else => 4,
-        };
-        var color: [2][4]Block = undefined;
-        var present = [_]bool{ false, false };
-        if (n != 0) {
-            for ([_]Plane{ e.pic.cb.?, e.pic.cr.? }, 0..) |p, k| {
-                const cols: usize = if (fmt == 3) 2 else 1;
-                for (color[k][0..n], 0..) |*b, i| {
-                    b.* = Block.predict(p, e.history[k + 1], x / e.layout.dx + 4 * (i % cols), y / e.layout.dy + 4 * (i / cols), mode, false);
-                    present[k] = present[k] or b.cost != 0;
+        var group = Group{};
+        group.blocks[0] = luma;
+        if (fmt != 0) {
+            try a.decision(&c.chroma_mode, false); // derived mode
+            const cols = 2 / e.layout.dx;
+            const n = cols * (2 / e.layout.dy);
+            for ([_]Plane{ e.pic.cb.?, e.pic.cr.? }, 1..) |p, k| {
+                for (group.blocks[k][0..n], 0..) |*b, i| {
+                    b.* = Block.predict(p, e.history[k], x / e.layout.dx + 4 * (i % cols), y / e.layout.dy + 4 * (i / cols), mode, false);
+                    if (b.cost != 0) group.present[k] = true;
                 }
-                if (fmt == 2) {
-                    for (color[k][0..n]) |b| try a.decision(&c.cbf_chroma[0], b.cost != 0);
-                } else try a.decision(&c.cbf_chroma[0], present[k]);
             }
         }
-        for (&luma, 0..) |*b, i| {
-            if (fmt == 3) for (0..2) |k| {
-                if (present[k]) try a.decision(&c.cbf_chroma[1], color[k][i].cost != 0);
-            };
-            try a.decision(&c.cbf_luma[0], b.cost != 0);
-            try coefficients(a, c, b, mode, false);
-            if (fmt == 3) {
-                for (0..2) |k| try coefficients(a, c, &color[k][i], mode, true);
-            } else if (i == 3 and n != 0) {
-                for (&color) |*blocks| for (blocks[0..n]) |*ch| try coefficients(a, c, ch, mode, true);
-            }
-        }
+        try group.emit(a, c, fmt, 0, .{ true, true }, mode, mode);
     }
 
     fn picture(e: *Encoder) !void {
@@ -545,6 +561,7 @@ pub const Tiles = struct {
         };
         try sliceHeader(s);
         const qp = t.quant.qp;
+        if (t.options.search == .full) return @import("search.zig").picture(s, pic, l, qp, t.quant.offset);
         var e = Encoder{ .a = .{ .stream = s }, .c = cabac.IntraContexts.init(qp orelse 26), .pic = pic, .layout = l };
         const yn: usize = 17 * l.width;
         const cn = if (l.format == 0) 0 else yn / l.dx;

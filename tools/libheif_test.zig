@@ -52,6 +52,7 @@ fn roundTrip(bits: u32, full: bool, tiled: bool, compression: heic.Compression) 
     alpha.samples = &mask;
     const tile: ?heic.TileSize = if (tiled) .{ .width = 64, .height = 64 } else null;
     const bytes = try heic.encode(t.allocator, .{ .y = y, .cb = cb, .cr = cr }, .{
+        .search = if (tiled) .full else .fast,
         .compression = compression,
         .tile_size = tile,
         .alpha = alpha,
@@ -122,7 +123,7 @@ test "libheif reads packed RGBA and odd-size chroma grids" {
     opts.*.output_image_nclx_profile_passthrough = 1;
     for ([_]heic.Chroma{ .rgb, .yuv444, .yuv422, .yuv420 }) |chroma| {
         for ([_]bool{ false, true }) |tiled| {
-            const bytes = try heic.encodePixels(t.allocator, .{ .width = w, .height = h, .pixels = &pixels, .format = .rgba8 }, .{ .chroma = chroma, .tile_size = if (tiled) .{ .width = 64, .height = 64 } else null });
+            const bytes = try heic.encodePixels(t.allocator, .{ .width = w, .height = h, .pixels = &pixels, .format = .rgba8 }, .{ .search = if (tiled) .full else .fast, .chroma = chroma, .tile_size = if (tiled) .{ .width = 64, .height = 64 } else null });
             defer t.allocator.free(bytes);
             const ctx = c.heif_context_alloc() orelse return error.OutOfMemory;
             defer c.heif_context_free(ctx);

@@ -138,3 +138,63 @@ pub const Arithmetic = struct {
         try a.stream.alignOne();
     }
 };
+
+/// CABAC interval simulation for mode decisions. Low and byte carries
+/// affect the bit pattern but not the width of the remaining interval.
+pub const Rate = struct {
+    range: u16,
+    shifts: u32 = 0,
+
+    pub fn decision(a: *Rate, c: *Context, value: bool) error{}!void {
+        const lps = c.lpsRange(a.range);
+        const rare = c.mps != value;
+        a.range = if (rare) lps else a.range - lps;
+        c.update(rare);
+        const n = @clz(a.range) - 7;
+        a.range <<= @intCast(n);
+        a.shifts += n;
+    }
+
+    pub fn bypass(a: *Rate, _: bool) error{}!void {
+        a.shifts += 1;
+    }
+    pub fn bypassBits(a: *Rate, _: u32, count: u5) error{}!void {
+        a.shifts += count;
+    }
+
+    const fractions = blk: {
+        @setEvalBranchQuota(10000);
+        var f: [256]u16 = undefined;
+        for (&f, 256..) |*v, r| v.* = @intFromFloat(@round(256.0 * @log2(512.0 / @as(f64, @floatFromInt(r)))));
+        break :blk f;
+    };
+
+    // Absolute offset cancels for candidates starting at the same range.
+    pub fn bits256(a: Rate) u32 {
+        return a.shifts * 256 + fractions[a.range - 256];
+    }
+};
+
+test "rate simulation tracks arithmetic normalization, pending bytes and context transitions" {
+    const t = std.testing;
+    var stream = Stream{ .allocator = t.allocator, .escape = false };
+    defer stream.bytes.deinit(t.allocator);
+    var coder = Arithmetic{ .stream = &stream };
+    var trial = Rate{ .range = coder.range };
+    var model = Context.init(139, 27);
+    var copy = model;
+    var rand = std.Random.DefaultPrng.init(123);
+    for (0..2048) |i| {
+        const bit = rand.random().boolean();
+        try coder.decision(&model, bit);
+        try trial.decision(&copy, bit);
+        if (i % 7 == 0) {
+            try coder.bypassBits(31, 5);
+            try trial.bypassBits(31, 5);
+        }
+        try t.expectEqual(model, copy);
+        try t.expectEqual(coder.range, trial.range);
+        const bytes = stream.bytes.items.len + coder.followers + @as(usize, @intFromBool(coder.pending != null));
+        try t.expectEqual(bytes * 8 + coder.width - 9, trial.shifts);
+    }
+}

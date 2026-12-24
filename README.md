@@ -117,6 +117,7 @@ pub fn writePhoto(allocator: std.mem.Allocator, input: heic.Pixels) ![]u8 {
     return heic.encodePixels(allocator, input, .{
         .chroma = .yuv420,
         .compression = .{ .quality = 75 },
+        .search = .full,
         .tile_size = .{ .width = 512, .height = 512 },
     });
 }
@@ -147,6 +148,31 @@ Explicit QP mode keeps the requested luma QP. In stress tests, FFmpeg
 6.1.1 also differed on a few samples at 12-bit QP 49 with CPU
 optimizations enabled. Its scalar path, an upstream FFmpeg build and
 libde265 agreed with openheic on those pictures.
+
+### Choose an intra search
+
+The packed, planar and Annex B encoders accept `.search` independently of
+`.compression`. The setting applies to each picture, including alpha and
+depth. Auxiliary samples remain lossless.
+
+- `.fast` (default) uses 8×8 coding units, ranks DC, horizontal and vertical
+  prediction by absolute residuals, and derives chroma from luma.
+- `.full` compares a 16×16 coding unit with four 8×8 units. Each candidate
+  searches planar, DC and all 33 angular luma modes, then tests all five
+  chroma choices for the selected luma mode. Partial coding-tree units
+  split at the coded picture boundary. Both paths use 4×4 transforms.
+
+Full search minimizes `D + λR`. Distortion is squared reconstruction
+error before deblocking. Rate is estimated from CABAC interval changes
+with a private copy of the current context models. The estimate excludes
+byte alignment and emulation prevention. The encoder evaluates the four
+children in coding order, so later children can predict from earlier
+reconstructions. Only the winning partition reaches the output stream.
+
+For lossy pictures, `λ = 0.57 × 2^((QP − 12)/3 + 2 × (bit_depth − 8))`.
+Lossless candidates have zero distortion, so only rate matters.
+Full search costs substantially more CPU time. It can trade a small
+increase in distortion for fewer bits at a fixed QP.
 
 ## Write a HEIC file from planar samples
 
@@ -293,8 +319,8 @@ Range signalling defaults to full range and never changes sample values.
   height (4:2:0). Subsampled dimensions must divide evenly.
 - Each visible dimension must be between 1 and 65,528. Edge replication
   and an SPS conformance window preserve non-block-aligned dimensions.
-- The encoder chooses DC, horizontal or vertical prediction per 8×8 coding
-  unit. In lossless mode it CABAC-codes exact 4×4 residuals with transquant bypass.
+- Use `.search = .full` for adaptive partitions and all intra modes.
+  Lossless mode CABAC-codes exact 4×4 residuals with transquant bypass.
   It signals a Range Extensions still-picture profile. Decoders limited
   to Main or Main 10 may reject this profile.
 

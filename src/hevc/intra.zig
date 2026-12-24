@@ -99,12 +99,14 @@ fn lumaMode(d: *cabac.Decoder, mpm: bool, left: u8, above: u8) !u8 {
 }
 
 fn chromaMode(d: *cabac.Decoder, c: *cabac.IntraContexts, luma: u8, format: u32) !u8 {
-    var mode = luma;
-    if (try d.decision(&c.chroma_mode)) {
-        const explicit = [_]u8{ 0, 26, 10, 1 };
-        mode = explicit[try d.bypassBits(2)];
-        if (mode == luma) mode = 34;
-    }
+    const index: u8 = if (try d.decision(&c.chroma_mode)) 1 + @as(u8, @intCast(try d.bypassBits(2))) else 0;
+    return chromaPrediction(luma, format, index);
+}
+
+/// Index zero derives the luma direction. Indices 1..4 are explicit.
+pub fn chromaPrediction(luma: u8, format: u32, index: u8) u8 {
+    const explicit = [_]u8{ 0, 26, 10, 1 };
+    const mode = if (index == 0) luma else if (explicit[index - 1] == luma) 34 else explicit[index - 1];
     const map422 = [_]u8{ 0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31 };
     return if (format == 2) map422[mode] else mode;
 }

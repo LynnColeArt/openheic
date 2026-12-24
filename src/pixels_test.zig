@@ -148,6 +148,7 @@ fn lossyGrid(allocator: std.mem.Allocator) !void {
     for (&pixels, 0..) |*v, i| v.* = @truncate(i * 79 + i / 11);
     var codes = [_]u16{ 0, 12, 247, 255 };
     const bytes = try h.encodePixels(allocator, .{ .width = 35, .height = 19, .pixels = &pixels, .format = .rgba8 }, .{
+        .search = .full,
         .chroma = .yuv420,
         .tile_size = .{ .width = 16, .height = 16 },
         .compression = .{ .quality = 50 },
