@@ -1,6 +1,7 @@
 //! Exhaustive intra directions and adaptive coding and transform trees.
 //! Trial coding copies CABAC models and interval width, never output bytes.
 const std = @import("std");
+const builtin = @import("builtin");
 const residual = @import("residual.zig");
 const enc = @import("encode.zig");
 const write = @import("write.zig");
@@ -109,6 +110,7 @@ const BlockCache = struct {
 // extensions of a prediction perimeter, use the decoder's sentinel.
 const Window = struct {
     src: Plane,
+    source_x: usize = 0,
     rec: Plane,
     dx: usize,
     dy: usize,
@@ -144,13 +146,14 @@ const Window = struct {
 
     fn compute(w: *Window, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
         const p = w.rec;
+        const sx = w.source_x + x;
         const v = 1 + y % (32 / w.dy);
         predict.reconstruct(p, .{ .left = 0, .top = 0, .right = p.width, .bottom = p.height }, x, v, n, mode, luma, w.dx == 1, false, null);
         for (0..n) |j| {
             const src = w.src.row(@min(y + j, w.src.height - 1));
             const pred = p.row(v + j)[x..][0..n];
             for (pred, 0..) |*sample, i| {
-                const target = src[@min(x + i, w.src.width - 1)];
+                const target = src[@min(sx + i, w.src.width - 1)];
                 coeff[n * j + i] = @as(i16, @intCast(target)) - @as(i16, @intCast(sample.*));
                 if (w.qp == null) sample.* = target;
             }
@@ -170,8 +173,8 @@ const Window = struct {
             const k = n * j + i;
             const value = @as(i32, sample.*);
             const decoded = std.math.clamp(value + recon[k], 0, peak);
-            if (x + i < w.src.width and y + j < w.src.height) {
-                const delta = @as(i32, w.src.row(y + j)[x + i]) - decoded;
+            if (sx + i < w.src.width and y + j < w.src.height) {
+                const delta = @as(i32, w.src.row(y + j)[sx + i]) - decoded;
                 sse += @intCast(delta * delta);
             }
             sample.* = @intCast(decoded);
@@ -320,6 +323,7 @@ const Search = struct {
     lambda: u64,
     scratch: Tree = .{},
     plan: [21]Decision = undefined,
+    workers: []Worker = &.{},
 
     fn components(s: *Search) []Window {
         return s.planes[0..if (s.fmt == 0) @as(usize, 1) else 3];
@@ -409,20 +413,19 @@ const Search = struct {
         }
     }
 
-    fn choose(s: *Search, r: Region, state: *State) !Unit {
-        const row = (r.y / 8) % 4;
-        const col = (r.x / 8) % 4;
-        const start = state.trial;
+    fn evaluate(s: *Search, job: Job, first: usize, end: usize) std.mem.Allocator.Error!Result {
+        const r = job.region;
+        const start = job.start;
         const count: usize = if (s.fmt == 0) 1 else 5;
         var best: u64 = std.math.maxInt(u64);
-        var u: Unit = undefined;
+        var winner: Result = undefined;
         // Derived chroma depends on the luma direction. Score each legal
         // syntax pair from the same CABAC state with its own transform tree.
-        for (0..35) |m| {
+        for (first..end) |m| {
             for (0..count) |i| {
                 var choice = Unit{
-                    .left = state.left.modes[row],
-                    .above = state.top.modes[col],
+                    .left = job.left,
+                    .above = job.above,
                     .bypass = s.planes[0].qp == null,
                     .luma = @intCast(m),
                     .index = @intCast(i),
@@ -436,11 +439,32 @@ const Search = struct {
                 const cost = candidate.cost(s.lambda);
                 if (cost < best) {
                     best = cost;
-                    state.trial = candidate;
-                    u = choice;
+                    winner = .{ .unit = choice, .trial = candidate };
                 }
             }
         }
+        return winner;
+    }
+
+    fn choose(s: *Search, r: Region, state: *State) !Unit {
+        const row = (r.y / 8) % 4;
+        const col = (r.x / 8) % 4;
+        const job = Job{ .region = r, .start = state.trial, .left = state.left.modes[row], .above = state.top.modes[col] };
+        const count = s.workers.len + 1;
+        for (s.workers, 1..) |*worker, i| {
+            worker.submit(s, job, 35 * i / count, 35 * (i + 1) / count);
+        }
+        const local = s.evaluate(job, 0, 35 / count);
+        // Always drain outstanding work before propagating an error.
+        for (s.workers) |*worker| worker.wait();
+        var best = try local;
+        // Contiguous ranges and strict comparison preserve serial ties.
+        for (s.workers) |*worker| {
+            const result = try worker.result;
+            if (result.trial.cost(s.lambda) < best.trial.cost(s.lambda)) best = result;
+        }
+        state.trial = best.trial;
+        const u = best.unit;
         s.restore(r, u);
         state.left.update(row, r, u.luma);
         state.top.update(col, r, u.luma);
@@ -499,7 +523,101 @@ const Search = struct {
     }
 };
 
-pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32) !void {
+const Job = struct {
+    region: Region,
+    start: Trial,
+    left: u8,
+    above: u8,
+};
+
+const Result = struct { unit: Unit, trial: Trial };
+
+// A picture owns its workers. Only the caller allocates, updates the
+// coding tree and emits syntax. Each worker writes private trial state.
+const Worker = struct {
+    thread: std.Thread = undefined,
+    io: std.Io,
+    ready: std.Io.Event = .unset,
+    done: std.Io.Event = .unset,
+    job: ?Job = null,
+    first: usize = undefined,
+    end: usize = undefined,
+    result: std.mem.Allocator.Error!Result = undefined,
+    search: Search,
+    caches: []BlockCache = undefined,
+    rows: [3][96 * 33]u16 = undefined,
+
+    fn run(w: *Worker) void {
+        while (true) {
+            w.ready.waitUncancelable(w.io);
+            w.ready.reset();
+            const job = w.job orelse return;
+            w.result = w.search.evaluate(job, w.first, w.end);
+            w.done.set(w.io);
+        }
+    }
+
+    fn submit(w: *Worker, parent: *Search, job: Job, first: usize, end: usize) void {
+        // Rebase by whole CTUs so cache coordinates and Morton positions
+        // remain stable. Include the left neighbor and upper-right extension.
+        const base = (job.region.x / 32 * 32) -| 32;
+        for (w.search.components(), parent.components()) |*dst, src| {
+            const off = base / src.dx;
+            // An edge tile can contain entire CTUs of replicated padding.
+            // Keep source coordinates absolute for clipping and visible SSE.
+            dst.source_x = off;
+            dst.rec.width = @min(96 / src.dx, src.rec.width - off);
+            for (0..src.rec.height) |y| {
+                @memcpy(dst.rec.row(y), src.rec.row(y)[off..][0..dst.rec.width]);
+            }
+        }
+        w.first = first;
+        w.end = end;
+        w.job = job;
+        w.job.?.region.x -= base;
+        w.ready.set(w.io);
+    }
+
+    fn wait(w: *Worker) void {
+        w.done.waitUncancelable(w.io);
+        w.done.reset();
+    }
+
+    fn stop(w: *Worker, allocator: std.mem.Allocator) void {
+        if (builtin.single_threaded) unreachable;
+        w.job = null;
+        w.ready.set(w.io);
+        w.thread.join();
+        allocator.free(w.caches);
+    }
+
+    fn start(w: *Worker, parent: *Search, io: std.Io, allocator: std.mem.Allocator) !bool {
+        if (builtin.single_threaded) return false;
+        w.* = .{ .io = io, .search = .{ .fmt = parent.fmt, .height = parent.height, .lambda = parent.lambda } };
+        for (w.search.components(), parent.components(), 0..) |*dst, src, k| {
+            dst.* = src;
+            dst.rec.samples = &w.rows[k];
+            dst.rec.stride = 96;
+        }
+        w.caches = try w.search.attachCaches(allocator);
+        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{w}) catch {
+            allocator.free(w.caches);
+            return false;
+        };
+        return true;
+    }
+};
+
+fn threadCount(requested: u8, layout: enc.Layout) usize {
+    if (builtin.single_threaded) return 1;
+    if (requested != 0) return @min(35, requested);
+    // A small tile cannot amortize starting a pool. Seven threads divide
+    // the 35 luma modes evenly on machines with enough CPUs.
+    if (layout.width * layout.height < 32 * 32) return 1;
+    return @min(7, std.Thread.getCpuCount() catch 1);
+}
+
+pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8) !void {
     var a = write.Arithmetic{ .stream = stream };
     var c = Contexts.init(qp orelse 26);
     var search = Search{ .height = l.height, .fmt = l.format, .lambda = multiplier(qp, pic.y.depth) };
@@ -532,6 +650,16 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
     }
     const caches = try search.attachCaches(stream.allocator);
     defer stream.allocator.free(caches);
+    // Use the threaded backend only for event waits and wakes. No I/O
+    // pool, signal handler installation or shared allocator is required.
+    var events: std.Io.Threaded = .init_single_threaded;
+    const workers = try stream.allocator.alloc(Worker, threadCount(threads, l) - 1);
+    defer stream.allocator.free(workers);
+    defer for (search.workers) |*worker| worker.stop(stream.allocator);
+    for (workers, 0..) |*worker, i| {
+        if (!try worker.start(&search, events.io(), stream.allocator)) break;
+        search.workers = workers[0 .. i + 1];
+    }
     // Split context crosses CTU rows. The luma MPM above a CTU is DC.
     var above: [8192]u8 = @splat(0);
     var y: usize = 0;
@@ -542,6 +670,9 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
         while (x < l.width) : (x += 32) {
             const r = Region{ .x = x, .y = y, .size = 32 };
             for (caches) |*cache| cache.reset();
+            for (search.workers) |*worker| {
+                for (worker.caches) |*cache| cache.reset();
+            }
             const top = above[x / 8 ..][0..4];
             var state = State{ .trial = .{ .a = .{ .range = a.range }, .c = c }, .left = left, .top = .{ .depths = top.* } };
             try search.tree(&state, r);

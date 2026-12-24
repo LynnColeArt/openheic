@@ -18,6 +18,8 @@ pub const Pixels = struct {
 pub const Chroma = enum { rgb, yuv444, yuv422, yuv420 };
 pub const Options = struct {
     search: hevc.Search = .fast,
+    /// Full search threads including the caller. 0 selects automatically, 1 runs serially.
+    threads: u8 = 0,
     compression: hevc.Compression = .lossless,
     chroma_qp_offset: i8 = 0,
     chroma: Chroma = .rgb,
@@ -183,6 +185,7 @@ pub fn encodePixels(a: std.mem.Allocator, input: Pixels, opts: Options) ![]u8 {
     return writer.encodeCanvas(a, planes, .{
         .color = c,
         .search = opts.search,
+        .threads = opts.threads,
         .compression = opts.compression,
         .chroma_qp_offset = opts.chroma_qp_offset,
         .tile_size = opts.tile_size,

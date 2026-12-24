@@ -186,7 +186,7 @@ Within a coding-tree unit, full search reuses coefficients, reconstructed
 samples and distortion when the component, position, size, direction and
 entire prediction perimeter match. Each trial still computes its own
 CABAC rate. The cache uses about 280 KiB for color or 26 KiB for
-monochrome, independent of image dimensions.
+monochrome per search thread, independent of image dimensions.
 
 The mode search covers every legal pair for the encoder’s 2N×2N
 prediction units. Tree decisions are local. Each child commits its best
@@ -197,6 +197,32 @@ For lossy pictures, `λ = 0.57 × 2^((QP − 12)/3 + 2 × (bit_depth − 8))`.
 Lossless candidates have zero distortion, so only rate matters.
 Full search costs substantially more CPU time. It can trade a small
 increase in distortion for fewer bits at a fixed QP.
+
+### Set the thread count
+
+`encodePixels`, `encode` and `hevc.encodeIntra` accept `.threads` for full
+search, including alpha and depth. For example, `.{ .search = .full,
+.threads = 4 }` uses the caller and up to three background workers.
+The default fast search stays serial.
+
+- `.threads = 0` (default) uses up to seven available CPUs. Pictures or
+  tiles with fewer than 1,024 coded luma samples run serially.
+- `.threads = 1` disables background workers. This is useful when an
+  application already processes multiple images concurrently.
+- Larger values set a limit including the caller, capped at 35 luma
+  directions. Single-threaded builds always run serially. If the OS
+  cannot start a worker, encoding continues with the threads available.
+
+The encoder divides luma directions into contiguous ranges. Each thread
+evaluates its own mode pairs and transform trees from the same starting
+state. The caller compares winners in mode order, resolves ties in favor
+of the first candidate and writes the stream in coding order. Changing the
+thread count preserves the encoded bytes.
+
+Workers are reused for the duration of one picture or tile. The caller
+owns all allocations, so the supplied allocator need not be thread-safe.
+On 64-bit Linux each extra worker uses about 306 KiB for color or 52 KiB
+for monochrome, including its cache, plus a 512 KiB thread stack request.
 
 ## Write a HEIC file from planar samples
 

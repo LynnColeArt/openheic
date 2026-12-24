@@ -179,3 +179,26 @@ fn lossyGrid(allocator: std.mem.Allocator) !void {
 test "lossy grid keeps alpha and depth exact and frees prediction buffers on failure" {
     try t.checkAllAllocationFailures(a, lossyGrid, .{});
 }
+
+test "parallel RGBA grid matches serial output with whole CTUs of edge padding" {
+    // The second 96-pixel tile has only two visible columns.
+    var data: [98 * 8 * 4]u8 = undefined;
+    for (&data, 0..) |*v, i| v.* = @truncate(79 * i + i / 9);
+    var codes: [16 * 8]u16 = undefined;
+    for (&codes, 0..) |*v, i| v.* = @intCast(i);
+    const pixels = h.Pixels{ .width = 98, .height = 8, .format = .rgba8, .pixels = &data };
+    var opts = h.PixelEncodeOptions{
+        .search = .full,
+        .threads = 1,
+        .tile_size = .{ .width = 96, .height = 8 },
+        .chroma = .yuv420,
+        .compression = .{ .qp = 26 },
+        .depth = .{ .plane = .{ .samples = &codes, .width = 16, .height = 8, .stride = 16, .depth = 8 } },
+    };
+    const serial = try h.encodePixels(a, pixels, opts);
+    defer a.free(serial);
+    opts.threads = 3;
+    const parallel = try h.encodePixels(a, pixels, opts);
+    defer a.free(parallel);
+    try t.expectEqualSlices(u8, serial, parallel);
+}

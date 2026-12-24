@@ -28,6 +28,8 @@ pub const Search = enum {
 
 pub const Options = struct {
     search: Search = .fast,
+    /// Full search threads including the caller. 0 selects automatically, 1 runs serially.
+    threads: u8 = 0,
     compression: Compression = .lossless,
     /// Applied to both chroma planes before HEVC chroma QP mapping.
     chroma_qp_offset: i8 = 0,
@@ -494,7 +496,7 @@ pub const Tiles = struct {
         };
         try sliceHeader(s);
         const qp = t.quant.qp;
-        if (t.options.search == .full) return @import("search.zig").picture(s, pic, l, qp, t.quant.offset);
+        if (t.options.search == .full) return @import("search.zig").picture(s, pic, l, qp, t.quant.offset, t.options.threads);
         var e = Encoder{ .a = .{ .stream = s }, .c = cabac.IntraContexts.init(qp orelse 26), .pic = pic, .layout = l };
         const yn: usize = 17 * l.width;
         const cn = if (l.format == 0) 0 else yn / l.dx;

@@ -257,7 +257,9 @@ test "full search is deterministic and improves rate-distortion on diagonal text
     const price = 232 * 8;
     try t.expect(full.error_squared + price * full.len < fast.error_squared + price * fast.len);
     try t.expect(full.error_squared * 10 < fast.error_squared * 11);
-    const one = try h.encodeIntra(t.allocator, pic, opts);
+    var serial = opts;
+    serial.threads = 1;
+    const one = try h.encodeIntra(t.allocator, pic, serial);
     defer t.allocator.free(one);
     const two = try h.encodeIntra(t.allocator, pic, opts);
     defer t.allocator.free(two);
@@ -292,4 +294,40 @@ test "full search signals nonzero coefficients at every transform size and mixed
     }
     try t.expectEqual(4 | 8 | 16 | 32, sizes);
     try t.expect(mixed);
+}
+
+test "joint search is bit-exact across thread counts and CTU window shifts" {
+    // Four CTU columns exercise both ends of the worker's moving window.
+    // Use strided 4:2:2 planes, including repeated samples and a partial CTU.
+    var data: [3][103 * 10]u16 = undefined;
+    const pic = h.Picture{
+        .y = plane(&data[0], 100, 10, 10),
+        .cb = plane(&data[1], 50, 10, 10),
+        .cr = plane(&data[2], 50, 10, 10),
+    };
+    for (&data, 0..) |*samples, k| for (samples, 0..) |*v, i| {
+        v.* = if (i % 103 < 16) 512 else @intCast((i * i + 53 * i + 79 * k) % 1024);
+    };
+    for ([_]h.Compression{ .lossless, .{ .qp = 27 } }) |compression| {
+        var options = h.EncodeOptions{ .search = .full, .threads = 1, .compression = compression };
+        const serial = try h.encodeIntra(t.allocator, pic, options);
+        defer t.allocator.free(serial);
+        for ([_]u8{ 2, 4, 0 }) |count| {
+            options.threads = count;
+            const parallel = try h.encodeIntra(t.allocator, pic, options);
+            defer t.allocator.free(parallel);
+            try t.expectEqualSlices(u8, serial, parallel);
+        }
+    }
+}
+
+fn workerAllocations(a: std.mem.Allocator) !void {
+    var data: [11 * 8]u16 = @splat(128);
+    const pic = h.Picture{ .y = plane(&data, 8, 8, 8), .cb = null, .cr = null };
+    const bytes = try h.encodeLossless(a, pic, .{ .search = .full, .threads = 3 });
+    defer a.free(bytes);
+}
+
+test "joint search joins workers on partial startup and output allocation failures" {
+    try t.checkAllAllocationFailures(t.allocator, workerAllocations, .{});
 }
