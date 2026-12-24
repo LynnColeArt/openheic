@@ -275,3 +275,62 @@ The controller reduced worker requests without a consistent elapsed-time
 gain on this crop. Both thread limits regressed in the competing-encoder
 run. Small changes should be interpreted cautiously given the shared
 host and sample size.
+
+## Two competing full-search encoders
+
+The earlier background loop could switch versions independently of the
+foreground process. To isolate scheduler changes, `tools/compete.py`
+starts two processes using the same build for each measurement. It
+requests one encode from each before reading either result. The two
+processes share CPUs 0 and 1, with CPUs 2 and 3 also available to the
+first. Both read the same 160×160 RGB8 crop and use 4:2:0 at QP 26.
+The controller checks every complete HEIC against the first build's
+single-threaded output. A mismatch terminates the benchmark.
+
+Build the **same benchmark driver** against each revision. On Linux with
+Python 3 and `taskset`, run from the repository root with a photograph
+at least 160×160. Adjust the CPU masks for the host if needed.
+
+```sh
+benchdir=$(mktemp -d)
+for rev in af79516 0203f84 HEAD; do
+  mkdir "$benchdir/$rev"
+  git archive "$rev" src | tar -x -C "$benchdir/$rev"
+  zig build-exe -OReleaseFast --dep openheic -Mroot=tools/benchmark.zig \
+    -Mopenheic="$benchdir/$rev/src/root.zig" -femit-bin="$benchdir/bench-$rev"
+done
+python3 tools/compete.py photo.heic "$benchdir/bench-af79516" \
+  "$benchdir/bench-HEAD" "$benchdir/bench-0203f84" --rounds 12 --cpus 0-3 0,1
+```
+
+Each process measures `encodePixels` only. The controller excludes image
+loading, pipe traffic, verification and the serial warm-up. For each
+round, the longer of the two elapsed times represents the pair. Throughput
+is twice the number of rounds divided by the sum of those times. Paired
+speedup is the median ratio of baseline to candidate pair times. Twelve
+rounds cycle through all six build orders twice, alternating which thread
+limit runs first.
+
+The previous adaptive scheduler could halve its budget when the last
+worker ran late even if every worker joined in time. Keeping one spare
+above peak participation and removing clock reads corrected that
+behavior. In a 12-round trial, changing the budget alone yielded paired
+speedups of 0.981× and 0.975× against `af79516` at four and seven threads.
+The final version also groups both luma transform trees across the five
+chroma choices for each subsampled 8×8 direction. Explicit choices with
+matching chroma flags reuse the trial state through luma coding.
+
+The table shows the final 12-round comparison on the shared host with
+the pug crop. Throughput is in images per second across both encoders.
+
+| Requested per process | Fixed 0203f84 | Adaptive af79516 | Revised | Paired speedup vs adaptive | Paired speedup vs fixed |
+|---|---:|---:|---:|---:|---:|
+| 4 | 2.376 | 2.300 | 2.677 | 1.145× | 1.086× |
+| 7 | 2.518 | 2.680 | 3.035 | 1.135× | 1.064× |
+
+A six-round repeat under lighter load gave 1.072× and 1.022× paired
+speedups over the adaptive baseline, and 1.090× and 1.060× over fixed.
+The second process did not always benefit. Its median at seven threads
+went from 408.64 to 431.51 ms in the repeat, while the first process
+went from 336.54 to 301.50 ms. The overall gains on this crop do not
+guarantee lower latency for each competing encoder.

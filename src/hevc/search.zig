@@ -293,20 +293,23 @@ const Tree = struct {
     }
 
     fn emit(t: *const Tree, r: Region, u: Unit, a: anytype, c: *Contexts, fmt: u32, depth: usize, parent: [2]bool) std.mem.Allocator.Error!void {
+        try t.emitNode(r, u, a, c, fmt, depth, parent);
+        if (fmt == 0 or (r.size == 4 and fmt != 3)) return;
+        if (u.split(r) and (r.size != 8 or fmt == 3)) return;
+        try t.emitChroma(r, u, a, c, fmt);
+    }
+
+    fn emitNode(t: *const Tree, r: Region, u: Unit, a: anytype, c: *Contexts, fmt: u32, depth: usize, parent: [2]bool) std.mem.Allocator.Error!void {
         const log = r.log();
         const split = u.split(r);
         const f = t.flags[r.id];
         try f.emitPrefix(a, c, fmt, log, depth, split, parent);
         if (split) {
             for (0..4) |i| try t.emit(r.child(i), u, a, c, fmt, depth + 1, .{ f.present(0), f.present(1) });
-            // Emit shared chroma immediately after the last luma child.
-            if (log != 3 or fmt == 3) return;
         } else {
             try a.decision(&c.cbf_luma[@intFromBool(depth == 0)], f.y);
             if (f.y) try residual.encode(a, c, log, false, if (log < 4) u.luma else 0, t.coeff[0][r.off..][0 .. r.size * r.size]);
         }
-        if (fmt == 0 or (log == 2 and fmt != 3)) return;
-        try t.emitChroma(r, u, a, c, fmt);
     }
 
     fn emitChroma(t: *const Tree, r: Region, u: Unit, a: anytype, c: *Contexts, fmt: u32) !void {
@@ -376,15 +379,13 @@ const Search = struct {
 
     // Each trial starts with the same references and entropy state. Chroma
     // follows the luma tree until it reaches the minimum transform size.
-    fn partition(s: *Search, r: Region, u: *Unit, state: *Trial, depth: usize, ceiling: u64, cached: ?*const ChromaLeaf) !void {
+    fn partition(s: *Search, r: Region, u: *Unit, state: *Trial, depth: usize, ceiling: u64) !void {
         const t = &s.scratch;
         const color = s.fmt == 3 or (s.fmt != 0 and r.size >= 8);
         const shared = color and r.size == 8 and s.fmt != 3;
         var leaf = state.*;
         leaf.sse += t.luma(&s.planes[0], r, u.*);
-        const chroma_sse = if (cached) |leaf_uv|
-            leaf_uv.load(t, r, s.fmt)
-        else if (color) t.chroma(&s.planes, r, u.*) else 0;
+        const chroma_sse = if (color) t.chroma(&s.planes, r, u.*) else 0;
         leaf.sse += chroma_sse;
         try t.emit(r, u.*, &leaf.a, &leaf.c, s.fmt, depth, @splat(true));
         if (r.size == 4) {
@@ -419,7 +420,7 @@ const Search = struct {
             const fixed = !color or shared or (f.present(0) and f.present(1));
             if (fixed and split.cost(s.lambda) >= limit) break;
             const child = r.child(i);
-            try s.partition(child, u, &split, depth + 1, if (fixed) limit else std.math.maxInt(u64), null);
+            try s.partition(child, u, &split, depth + 1, if (fixed) limit else std.math.maxInt(u64));
             if (color and !shared) f.include(t.flags[child.id]);
         }
         if (shared) {
@@ -443,6 +444,62 @@ const Search = struct {
         }
     }
 
+    // For subsampled 8x8 units chroma never splits. Schedule both
+    // luma trees once per direction, reusing their coefficients across
+    // chroma choices. Keep the syntax order when resolving equal costs.
+    fn direction8(s: *Search, job: *const Job, r: Region, mode: u8, ceiling: u64) !?Result {
+        const headers = &job.headers[job.class(mode)];
+        var u = Unit{ .left = job.left, .above = job.above, .bypass = s.planes[0].qp == null, .luma = mode };
+        var leaves: [5]*const ChromaLeaf = undefined;
+        // Each direction has the four shared modes and at most one
+        // extra mode (derived or the replacement for a duplicate).
+        var local: ?ChromaLeaf = null;
+        var modes: [5]u8 = undefined;
+        for (&leaves, &modes, 0..) |*leaf, *chroma, i| {
+            chroma.* = intra.chromaPrediction(mode, s.fmt, @intCast(i));
+            leaf.* = job.chromaLeaf(chroma.*) orelse blk: {
+                std.debug.assert(local == null);
+                local = ChromaLeaf.prepare(s, r, chroma.*);
+                break :blk &local.?;
+            };
+        }
+        var winner: ?Result = null;
+        const t = &s.scratch;
+        for ([_]bool{ false, true }) |split| {
+            if (split) u.splits = @as(u32, 1) << @intCast(r.id);
+            s.planes[0].clear(r);
+            const luma_sse = t.luma(&s.planes[0], r, u);
+            var previous: ?*const ChromaLeaf = null;
+            var explicit: Trial = undefined;
+            for (leaves, modes, 0..) |leaf, chroma, i| {
+                u.index = @intCast(i);
+                u.chroma = chroma;
+                var trial = headers[@intFromBool(i != 0)];
+                // Split trials can displace an equal-cost unsplit
+                // trial only at an earlier chroma syntax index.
+                const limit = if (winner) |w| w.trial.cost(s.lambda) +| @intFromBool(i < w.unit.index) else ceiling;
+                // Explicit indices have identical mode headers. Matching
+                // chroma flags give identical CABAC state through luma.
+                t.flags[r.id].uv = leaf.flags;
+                if (previous != null and std.meta.eql(previous.?.flags, leaf.flags)) {
+                    trial = explicit;
+                } else {
+                    try t.emitNode(r, u, &trial.a, &trial.c, s.fmt, 0, @splat(true));
+                    if (i != 0) {
+                        previous = leaf;
+                        explicit = trial;
+                    }
+                }
+                trial.sse += luma_sse + leaf.sse;
+                if (trial.cost(s.lambda) >= limit) continue;
+                leaf.copy(t, r, false);
+                try t.emitChroma(r, u, &trial.a, &trial.c, s.fmt);
+                if (trial.cost(s.lambda) < limit) winner = .{ .unit = u, .trial = trial };
+            }
+        }
+        return winner;
+    }
+
     fn evaluate(s: *Search, job: *Job, r: Region, comptime parallel: bool) std.mem.Allocator.Error!?Result {
         const count: usize = if (s.fmt == 0) 1 else 5;
         var best: u64 = std.math.maxInt(u64);
@@ -456,10 +513,18 @@ const Search = struct {
                 if (m >= 35) break;
             }
             const mode: u8 = @intCast(m);
-            const headers = &job.headers[job.class(mode)];
             // A different worker may have evaluated a later mode first.
             // Keep equal-cost alternatives eligible for serial tie-breaking.
             if (parallel and wide_atomics) best = @min(best, job.ceiling.load(.monotonic) +| 1);
+            if (r.size == 8 and (s.fmt == 1 or s.fmt == 2)) {
+                if (try s.direction8(job, r, mode, best)) |result| {
+                    best = result.trial.cost(s.lambda);
+                    winner = result;
+                    if (parallel and wide_atomics) _ = job.ceiling.fetchMin(best, .monotonic);
+                }
+                continue;
+            }
+            const headers = &job.headers[job.class(mode)];
             for (0..count) |i| {
                 var candidate = headers[@intFromBool(i != 0)];
                 if (candidate.cost(s.lambda) >= best) continue;
@@ -471,9 +536,8 @@ const Search = struct {
                     .index = @intCast(i),
                 };
                 if (s.fmt != 0) choice.chroma = intra.chromaPrediction(mode, s.fmt, choice.index);
-                const cached = job.chromaLeaf(s.fmt, r, choice.chroma);
-                if (cached != null) s.planes[0].clear(r) else s.clear(r);
-                try s.partition(r, &choice, &candidate, 0, best, cached);
+                s.clear(r);
+                try s.partition(r, &choice, &candidate, 0, best);
                 const cost = candidate.cost(s.lambda);
                 if (cost < best) {
                     best = cost;
@@ -578,13 +642,6 @@ const ChromaLeaf = struct {
             if (save) @memcpy(stored, block) else @memcpy(block, stored);
         };
     }
-
-    fn load(leaf: *const ChromaLeaf, t: *Tree, r: Region, fmt: u32) u64 {
-        std.debug.assert(r.size == 8 and (fmt == 1 or fmt == 2));
-        t.flags[r.id].uv = leaf.flags;
-        leaf.copy(t, r, false);
-        return leaf.sse;
-    }
 };
 
 const wide_atomics = @bitSizeOf(usize) >= 64;
@@ -605,8 +662,7 @@ const Job = struct {
 
     const recurring = [_]u8{ 0, 1, 10, 26 };
 
-    fn chromaLeaf(job: *const Job, fmt: u32, r: Region, mode: u8) ?*const ChromaLeaf {
-        if (r.size != 8 or (fmt != 1 and fmt != 2)) return null;
+    fn chromaLeaf(job: *const Job, mode: u8) ?*const ChromaLeaf {
         inline for (recurring, 0..) |m, i| if (mode == m) return &job.chroma[i];
         return null;
     }
@@ -646,15 +702,14 @@ const Result = struct {
     }
 };
 
-// Caller-owned feedback for a single CU size. A short window filters
-// isolated preemptions. Back off quickly and probe upward one worker
-// at a time. No observation affects candidate order or pruning rules.
+// Track participation per CU size. A helper that joins while directions
+// remain is evidence of useful capacity even when the caller later waits.
+// Leave one spare slot for a delayed wake and for recovery.
 const Schedule = struct {
     limit: usize,
     target: usize,
     samples: u8 = 0,
-    slow: u8 = 0,
-    participated: bool = false,
+    peak: usize = 0,
 
     fn init(limit: usize) Schedule {
         return .{ .limit = limit, .target = limit };
@@ -662,7 +717,6 @@ const Schedule = struct {
 
     fn budget(self: *Schedule) usize {
         if (self.target == 0 and self.limit != 0) {
-            // Even a serial fallback must periodically test availability.
             self.samples += 1;
             if (self.samples == 8) {
                 self.samples = 0;
@@ -672,25 +726,13 @@ const Schedule = struct {
         return self.target;
     }
 
-    fn observe(self: *Schedule, joined: usize, elapsed: i96, waiting: i96) void {
-        self.participated = self.participated or joined != 0;
-        // One late helper is common on short jobs. Only count pressure
-        // when at least half miss the work or the wait exceeds the search.
-        const missed = 2 * joined <= self.target;
-        const stalled = elapsed > 0 and waiting > @divTrunc(elapsed, 2);
+    fn observe(self: *Schedule, joined: usize) void {
+        self.peak = @max(self.peak, joined);
         self.samples += 1;
-        if (missed or stalled) self.slow += 1;
         if (self.samples < 4) return;
-
-        if (self.slow >= 2) {
-            // Keep the last helper if it ever arrived in time.
-            self.target = @max(self.target / 2, @intFromBool(self.participated));
-        } else if (self.slow == 0 and self.target < self.limit) {
-            self.target += 1;
-        }
+        self.target = if (self.peak == 0) self.target / 2 else @min(self.limit, self.peak + 1);
         self.samples = 0;
-        self.slow = 0;
-        self.participated = false;
+        self.peak = 0;
     }
 };
 
@@ -720,13 +762,10 @@ const Pool = struct {
         const count = schedule.budget();
         if (count == 0) return s.evaluate(job, r, false);
 
-        const start = std.Io.Clock.awake.now(p.io);
         p.submit(job, r, count);
         const local = s.evaluate(job, r, true);
         // Drain every claimed slot before propagating any trial error.
-        const drained = std.Io.Clock.awake.now(p.io);
         const completed = p.finish(count);
-        const end = std.Io.Clock.awake.now(p.io);
         var joined: usize = 0;
         var result = try local;
         for (completed) |*slot| {
@@ -734,7 +773,7 @@ const Pool = struct {
             const candidate = (try slot.result) orelse continue;
             if (result == null or candidate.before(result.?, s.lambda)) result = candidate;
         }
-        schedule.observe(joined, start.durationTo(end).nanoseconds, drained.durationTo(end).nanoseconds);
+        schedule.observe(joined);
         return result;
     }
 
@@ -904,7 +943,7 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
     }
     const caches = try search.attachCaches(stream.allocator);
     defer stream.allocator.free(caches);
-    // Use the threaded backend for timing and futexes. No I/O
+    // Use the threaded backend only for futex waits and wakes. No I/O
     // pool, signal handler installation or shared allocator is required.
     var events: std.Io.Threaded = .init_single_threaded;
     const workers = try stream.allocator.alloc(Worker, threadCount(threads, l) - 1);
@@ -1263,22 +1302,24 @@ test "pool closes unclaimed slots and reuses completed slots" {
     }
 }
 
-test "worker budget filters jitter and recovers within the configured limit" {
+test "worker budget follows peak participation with one spare slot" {
     var schedule = Schedule.init(6);
-    for (0..4) |i| schedule.observe(5, 90, if (i == 0) 60 else 45);
+    // A single busy search justifies retaining the existing capacity,
+    // even if the other searches exhausted their directions quickly.
+    for ([_]usize{ 1, 0, 6, 2 }) |joined| schedule.observe(joined);
     try std.testing.expectEqual(6, schedule.budget());
-    for (0..4) |i| schedule.observe(6, 90, if (i % 2 == 0) 46 else 0);
+
+    for ([_]usize{ 2, 0, 1, 2 }) |joined| schedule.observe(joined);
+    try std.testing.expectEqual(3, schedule.budget());
+    // One unused slot leaves room for a late helper without oscillating.
+    for (0..4) |_| schedule.observe(2);
     try std.testing.expectEqual(3, schedule.budget());
     for (4..7) |n| {
-        for (0..4) |_| schedule.observe(n - 1, 90, 0);
+        for (0..4) |_| schedule.observe(n - 1);
         try std.testing.expectEqual(n, schedule.budget());
     }
-    for (0..4) |_| schedule.observe(6, 0, 0);
+    for (0..4) |_| schedule.observe(6);
     try std.testing.expectEqual(6, schedule.budget());
-    // Slow completion alone need not force serial execution.
-    var last = Schedule.init(1);
-    for (0..4) |i| last.observe(@intFromBool(i == 0), 90, 60);
-    try std.testing.expectEqual(1, last.budget());
 
     var disabled = Schedule.init(0);
     for (0..16) |_| try std.testing.expectEqual(0, disabled.budget());
@@ -1308,4 +1349,36 @@ test "missed wakes fall back to serial and probe again without changing the winn
     }
     try std.testing.expectEqual(6, pool.schedules[1].budget());
     try std.testing.expectEqual(6, pool.schedules[2].budget());
+}
+
+test "batched 8x8 directions match individual chroma trials and their CABAC state" {
+    var fixture = TestBlock{};
+    var rng = std.Random.DefaultPrng.init(92);
+    const r = Region{ .x = 8, .y = 8, .size = 8, .id = 4, .off = 192 };
+    const start = Trial{ .a = .{ .range = 319 }, .c = Contexts.init(26), .sse = 73 };
+    for ([_]u32{ 1, 2 }) |fmt| {
+        var s = fixture.init(16, fmt);
+        for (s.components(), 0..) |w, k| {
+            for (w.src.samples) |*v| v.* = if (k == 1) 128 else rng.random().int(u8);
+            for (w.rec.samples) |*v| v.* = if (k == 1) 128 else rng.random().int(u8);
+        }
+        const job = try Job.init(&s, r, start, 26, 10);
+        for (0..35) |m| {
+            const mode: u8 = @intCast(m);
+            var expected: ?Result = null;
+            for (0..5) |i| {
+                var u = Unit{ .left = 26, .above = 10, .bypass = false, .luma = mode, .index = @intCast(i) };
+                u.chroma = intra.chromaPrediction(mode, fmt, u.index);
+                var trial = start;
+                try u.header(r, &trial.a, &trial.c, fmt);
+                s.clear(r);
+                try s.partition(r, &u, &trial, 0, std.math.maxInt(u64));
+                if (expected == null or trial.cost(s.lambda) < expected.?.trial.cost(s.lambda))
+                    expected = .{ .unit = u, .trial = trial };
+            }
+            const cost = expected.?.trial.cost(s.lambda);
+            try std.testing.expectEqualDeep(expected, try s.direction8(&job, r, mode, cost + 1));
+            try std.testing.expect(try s.direction8(&job, r, mode, cost) == null);
+        }
+    }
 }

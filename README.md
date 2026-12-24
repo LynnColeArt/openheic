@@ -254,17 +254,17 @@ chroma choices together. For 8×8 coding units the encoder uses at most
 four threads for color and runs monochrome trials on the caller. Larger
 units can use the entire pool.
 
-Within a picture or tile, the caller adjusts how many workers it wakes
-separately for 8×8, 16×16 and 32×32 units. It checks four parallel
-searches at a time. A search counts as overloaded if at least half
-the requested workers arrive after the queue empties or if the caller
-spends more than half the elapsed time waiting for results. Two or
-more such searches halve the worker budget, while four clear searches
-add one worker up to the limit. The last worker stays active if it
-joined any of the four searches in time. After falling back to serial
-search, the caller tries one worker again on the eighth unit of that
-size. These decisions affect scheduling only. The pool stays allocated
-until the picture or tile finishes.
+Within each picture or tile the caller tracks 8×8, 16×16 and 32×32
+units separately. For every four parallel searches of a given size,
+it records the largest number of workers that arrived while luma
+directions were still available. The next four searches allow that many
+workers plus one spare, up to the thread limit. A long wait for a busy
+worker no longer reduces the budget by itself.
+
+If no worker joined any of the four searches in time, the caller halves
+the budget. After falling back to serial search, it tries one worker
+again on the eighth unit of that size. The pool stays allocated until
+the picture or tile finishes.
 
 The caller publishes one job per parallel coding unit and wakes the
 group once. Workers claim result slots and copy the immutable reference
@@ -277,8 +277,11 @@ Trials share the CABAC state immediately after equivalent mode headers.
 Luma has three rate classes (first most probable mode, other probable
 modes and the remaining directions). Chroma has two (derived and
 explicit). For subsampled 8×8 units the four recurring chroma directions
-also share coefficients and distortion. Each candidate still codes its
-transform syntax against its own context state.
+also share coefficients and distortion. Within one luma direction, the
+worker evaluates each of the two luma transform trees once for all five
+chroma choices. Explicit chroma choices with identical coded-block flags
+share the CABAC state through the luma residuals. Each still prices its
+own chroma residuals.
 
 On 64-bit targets workers share the lowest completed cost as a pruning
 bound. Equal-cost candidates remain eligible. The caller orders winners

@@ -2,7 +2,7 @@
 const std = @import("std");
 const heic = @import("openheic");
 const a = std.heap.smp_allocator;
-const Mode = enum { decode, rgb, lossless, fast, full };
+const Mode = enum { decode, rgb, lossless, fast, full, worker };
 const clock = std.Io.Clock.awake;
 
 fn report(label: []const u8, times: []u64, w: usize, h: usize, size: usize) void {
@@ -34,7 +34,7 @@ fn decode(io: std.Io, bytes: []const u8, times: []u64, input: ?heic.Pixels, exac
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 3 or args.len > 6) {
-        std.debug.print("Usage: {s} image.heic decode|rgb|lossless|fast|full [odd_runs] [crop_side_or_0] [threads]\n", .{args[0]});
+        std.debug.print("Usage: {s} image.heic decode|rgb|lossless|fast|full|worker [odd_runs] [crop_side_or_0] [threads]\n", .{args[0]});
         return error.InvalidArguments;
     }
     const mode = std.meta.stringToEnum(Mode, args[2]) orelse return error.InvalidMode;
@@ -58,9 +58,10 @@ pub fn main(init: std.process.Init) !void {
     const options = heic.PixelEncodeOptions{
         .chroma = if (mode == .rgb) .rgb else .yuv420,
         .compression = if (mode == .rgb or mode == .lossless) .lossless else .{ .qp = 26 },
-        .search = if (mode == .full) .full else .fast,
+        .search = if (mode == .full or mode == .worker) .full else .fast,
         .threads = threads,
     };
+    if (mode == .worker) return worker(init.io, input, options);
     const reference = try heic.encodePixels(a, input, options);
     defer a.free(reference);
     for (times) |*ns| {
@@ -72,4 +73,29 @@ pub fn main(init: std.process.Init) !void {
     }
     report(@tagName(mode), times, w, h, reference.len);
     try decode(init.io, reference, times, input, mode == .rgb, 0);
+}
+
+// One request byte selects the thread limit. Keep the input hot between
+// requests and return the full HEIC outside the timed region for comparison.
+fn worker(io: std.Io, input: heic.Pixels, opts: heic.PixelEncodeOptions) !void {
+    var options = opts;
+    const out = std.Io.File.stdout();
+    while (true) {
+        var request: [1]u8 = undefined;
+        const n = std.Io.File.stdin().readStreaming(io, &.{&request}) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        };
+        if (n == 0) continue;
+        options.threads = request[0];
+        const start = clock.now(io);
+        const bytes = try heic.encodePixels(a, input, options);
+        defer a.free(bytes);
+        const elapsed = start.durationTo(clock.now(io)).toNanoseconds();
+        var header: [16]u8 = undefined;
+        std.mem.writeInt(u64, header[0..8], @intCast(elapsed), .little);
+        std.mem.writeInt(u64, header[8..16], bytes.len, .little);
+        try out.writeStreamingAll(io, &header);
+        try out.writeStreamingAll(io, bytes);
+    }
 }
