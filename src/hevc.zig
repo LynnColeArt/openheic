@@ -195,6 +195,7 @@ pub const AnnexB = struct {
 
 const reconstruction = @import("hevc/reconstruct.zig");
 pub const reconstruct = reconstruction.reconstruct;
+pub const decode = reconstruction.decode;
 pub const sampleCount = reconstruction.sampleCount;
 pub const Frame = reconstruction.Frame;
 pub const Plane = reconstruction.Plane;

@@ -349,6 +349,7 @@ pub const Pps = struct {
     column_widths: [19]u32 = @splat(0),
     row_heights: [21]u32 = @splat(0),
     uniform_spacing: bool = true,
+    sao_scale: [2]u3 = .{ 0, 0 },
     loop_filter_across_tiles: bool = true,
     loop_filter_across_slices: bool = false,
     deblocking_override: bool = false,
@@ -417,8 +418,7 @@ pub fn pps(input: Bits) !Pps {
                 const count = 1 + try b.ue(5);
                 for (0..2 * count) |_| _ = try b.se(-12, 12);
             }
-            _ = try b.ue(6);
-            _ = try b.ue(6);
+            for (&p.sao_scale) |*scale| scale.* = @intCast(try b.ue(6));
         }
     }
     try b.finish();

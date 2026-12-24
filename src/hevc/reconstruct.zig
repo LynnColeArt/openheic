@@ -1,4 +1,5 @@
-//! Reconstruct an intra picture before deblocking and sample-adaptive offsets.
+//! Single-slice intra reconstruction, with optional in-loop filtering.
+const Filter = @import("filter.zig");
 const std = @import("std");
 const sets = @import("sets.zig");
 const slice = @import("slice.zig");
@@ -91,8 +92,9 @@ fn quantizers(s: *const Sps, p: *const Pps, ctu: *const intra.Ctu, prev: *i32) [
     return result;
 }
 
-fn render(s: *const Sps, p: *const Pps, h: slice.Independent, ctu: *intra.Ctu, planes: Picture, tile: predict.Tile, prev: *i32) void {
+fn render(s: *const Sps, p: *const Pps, h: slice.Independent, ctu: *intra.Ctu, planes: Picture, tile: predict.Tile, prev: *i32, filter: ?Filter) void {
     const qps = quantizers(s, p, ctu, prev);
+    if (filter) |f| f.record(ctu, &qps);
     const lists: ?*const sets.ScalingLists = if (p.scaling) |*m| m else if (s.scaling) |*m| m else null;
     for (ctu.predictions[0..ctu.prediction_count]) |pred| {
         const luma = pred.plane == .y;
@@ -124,11 +126,23 @@ fn render(s: *const Sps, p: *const Pps, h: slice.Independent, ctu: *intra.Ctu, p
 /// Decode one complete independent intra slice into caller-owned planar storage.
 /// The returned views borrow storage. Its contents are unspecified on error.
 pub fn reconstruct(s: *const Sps, p: *const Pps, sl: *const slice.IntraSlice, storage: []u16) !Frame {
+    return run(null, s, p, sl, storage);
+}
+
+/// Decode and filter a complete intra picture. Scratch memory is released
+/// before returning. Both views borrow the caller's sample storage.
+pub fn decode(allocator: std.mem.Allocator, s: *const Sps, p: *const Pps, sl: *const slice.IntraSlice, storage: []u16) !Frame {
+    return run(allocator, s, p, sl, storage);
+}
+
+fn run(allocator: ?std.mem.Allocator, s: *const Sps, p: *const Pps, sl: *const slice.IntraSlice, storage: []u16) !Frame {
     const len = try sampleCount(s);
     if (storage.len < len) return error.BufferTooSmall;
     if (!sl.prefix.first or sl.address != 0) return error.IncompletePicture;
     if (s.luma_depth > 12 or s.chroma_depth > 12) return error.UnsupportedBitDepth;
     var walk = try intra.Traversal.init(s, p, sl);
+    const filter = if (allocator) |a| try Filter.init(a, &walk) else null;
+    defer if (filter) |f| f.deinit(allocator.?);
     var buf = storage[0..len];
     // An out-of-range sample marks positions not yet visited in Z order.
     @memset(buf, predict.unavailable);
@@ -150,10 +164,11 @@ pub fn reconstruct(s: *const Sps, p: *const Pps, sl: *const slice.IntraSlice, st
         };
         if (walk.x * size == tile.left and (p.entropy_sync or walk.y * size == tile.top)) prev = walk.header.qp;
         if (!try walk.next(&ctu)) return error.IncompletePicture;
-        render(s, p, walk.header, &ctu, planes, tile, &prev);
+        render(s, p, walk.header, &ctu, planes, tile, &prev, filter);
         remaining -= 1;
     }
     if (remaining != 0) return error.IncompletePicture;
+    if (filter) |f| f.apply(&walk, .{ y, cb, cr });
     return .{ .coded = planes, .visible = .{
         .y = crop(y, s, false),
         .cb = if (cb) |v| crop(v, s, true) else null,

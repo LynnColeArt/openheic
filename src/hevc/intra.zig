@@ -43,8 +43,19 @@ pub const Block = struct {
     offset: usize,
 };
 
+pub const Sao = struct {
+    pub const Component = struct {
+        kind: enum { off, band, edge } = .off,
+        position: u8 = 0, // first band or edge direction
+        offsets: [4]i16 = @splat(0),
+    };
+    merge: enum { none, left, above } = .none,
+    planes: [3]Component = @splat(.{}),
+};
+
 /// All storage is bounded by one 64x64 CTU with three full-resolution planes.
 pub const Ctu = struct {
+    sao: Sao,
     x: u32,
     y: u32,
     predictions: [768]Prediction,
@@ -187,7 +198,7 @@ pub const Traversal = struct {
         out.unit_count = 0;
         out.block_count = 0;
         out.level_count = 0;
-        try it.sao(left, above);
+        out.sao = try it.sao(left, above);
         try it.tree(out, out.x, out.y, it.s.log2_ctb_size);
         if (try it.d.terminate()) {
             if (it.parts.remaining != 0 or it.parts.rest.len != 0) return error.UnusedEntryPoint;
@@ -225,34 +236,44 @@ pub const Traversal = struct {
         }
     }
 
-    // Consume sample-adaptive offset parameters. Filtering belongs to reconstruction.
-    fn sao(it: *Traversal, left: bool, above: bool) !void {
+    fn sao(it: *Traversal, left: bool, above: bool) !Sao {
         const h = it.header;
-        if (!h.sao_luma and !h.sao_chroma) return;
+        if (!h.sao_luma and !h.sao_chroma) return .{};
         const d = &it.d;
-        if (left and try d.decision(&it.c.sao_merge)) return;
-        if (above and try d.decision(&it.c.sao_merge)) return;
-        var enabled = false;
-        var edge = false;
-        for (0..3) |plane| {
+        if (left and try d.decision(&it.c.sao_merge)) return .{ .merge = .left };
+        if (above and try d.decision(&it.c.sao_merge)) return .{ .merge = .above };
+        var params = Sao{};
+        for (&params.planes, 0..) |*component, plane| {
             if (!(if (plane == 0) h.sao_luma else h.sao_chroma)) continue;
-            if (plane != 2) {
-                enabled = try d.decision(&it.c.sao_type);
-                edge = enabled and try d.bypass();
+            if (plane == 2) {
+                // Cb and Cr share the type and edge direction, but not offsets.
+                component.kind = params.planes[1].kind;
+                component.position = params.planes[1].position;
+            } else if (try d.decision(&it.c.sao_type)) {
+                component.kind = if (try d.bypass()) .edge else .band;
             }
-            if (!enabled) continue;
+            if (component.kind == .off) continue;
             const depth = if (plane == 0) it.s.luma_depth else it.s.chroma_depth;
+            const scale = it.p.sao_scale[@intFromBool(plane != 0)];
+            if (scale > depth -| 10) return error.InvalidSaoScale;
             const limit = side(@min(10, depth) - 5) - 1;
-            var nonzero: u6 = 0;
-            for (0..4) |_| {
+            for (&component.offsets) |*v| {
                 var n: u32 = 0;
                 while (n < limit and try d.bypass()) n += 1;
-                nonzero += @intFromBool(n != 0);
+                v.* = @intCast(n << scale);
             }
-            if (!edge) {
-                _ = try d.bypassBits(nonzero + 5);
-            } else if (plane != 2) _ = try d.bypassBits(2);
+            if (component.kind == .band) {
+                for (&component.offsets) |*v| {
+                    if (v.* != 0 and try d.bypass()) v.* = -v.*;
+                }
+                component.position = @intCast(try d.bypassBits(5));
+            } else {
+                component.offsets[2] *= -1;
+                component.offsets[3] *= -1;
+                if (plane != 2) component.position = @intCast(try d.bypassBits(2));
+            }
         }
+        return params;
     }
 
     fn tree(it: *Traversal, out: *Ctu, x: u32, y: u32, log: u32) !void {

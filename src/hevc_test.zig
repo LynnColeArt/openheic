@@ -416,13 +416,7 @@ test "pre-filter samples agree with reference decoder across formats" {
         const frame = try h.reconstruct(&pic.s, &pic.p, &pic.slice, pixels);
         try t.expectEqual(pic.s.chroma_format == 0, frame.coded.cb == null);
         try t.expectEqual(pic.s.chroma_format == 0, frame.coded.cr == null);
-        var crc = std.hash.Crc32.init();
-        for (pixels) |v| {
-            var bytes: [2]u8 = undefined;
-            std.mem.writeInt(u16, &bytes, v, .little);
-            crc.update(&bytes);
-        }
-        try t.expectEqual(@as(u32, case[1]), crc.final());
+        try t.expectEqual(@as(u32, case[1]), sampleCrc(pixels));
     }
 }
 
@@ -452,4 +446,44 @@ test "reject incomplete slice and malformed crop before reconstruction" {
     try t.expectError(error.IncompletePicture, h.reconstruct(&pic.s, &pic.p, &pic.slice, &pixels));
     pic.s.crop_top = 1;
     try t.expectError(error.InvalidDimensions, h.sampleCount(&pic.s));
+}
+
+fn sampleCrc(samples: []const u16) u32 {
+    var crc = std.hash.Crc32.init();
+    for (samples) |v| {
+        var bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &bytes, v, .little);
+        crc.update(&bytes);
+    }
+    return crc.final();
+}
+
+// FFmpeg -apply_cropping 0, with normal in-loop filtering.
+test "filtered planes match reference output for combined and isolated filters" {
+    inline for (.{
+        .{ "exact", 0xb100741f },   .{ "rich", 0xd626272f },     .{ "rows", 0xe16f09e4 },
+        .{ "gray", 0xaa9a39a8 },    .{ "yuv422p", 0xcc1b11ee },  .{ "hd", 0xbaac1a31 },
+        .{ "depth12", 0x4815bcf0 }, .{ "sao-only", 0x6a7bde06 }, .{ "deblock-only", 0x3da53af2 },
+    }) |case| {
+        const pic = try Picture.parse(@embedFile("hevc/fixtures/" ++ case[0] ++ ".265"));
+        const pixels = try t.allocator.alloc(u16, try h.sampleCount(&pic.s));
+        defer t.allocator.free(pixels);
+        const frame = try h.decode(t.allocator, &pic.s, &pic.p, &pic.slice, pixels);
+        try t.expect(frame.coded.y.samples.ptr == pixels.ptr);
+        try t.expectEqual(@as(u32, case[1]), sampleCrc(pixels));
+    }
+}
+
+fn decodeWithScratch(allocator: std.mem.Allocator) !void {
+    const pic = try Picture.parse(@embedFile("hevc/fixtures/rich.265"));
+    var samples: [1536]u16 = undefined;
+    _ = try h.decode(allocator, &pic.s, &pic.p, &pic.slice, &samples);
+}
+
+test "release filter scratch on allocation and entropy errors" {
+    try t.checkAllAllocationFailures(t.allocator, decodeWithScratch, .{});
+    var pic = try Picture.parse(@embedFile("hevc/fixtures/rich.265"));
+    pic.slice.data = pic.slice.data[0..10];
+    var samples: [1536]u16 = undefined;
+    try t.expectError(error.Truncated, h.decode(t.allocator, &pic.s, &pic.p, &pic.slice, &samples));
 }

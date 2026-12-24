@@ -2,8 +2,8 @@
 
 A native Zig library for HEIC still images. The HEIF container parser indexes
 items and locates compressed image data without copying it.
-The HEVC module reconstructs single-slice intra pictures as planar samples
-before deblocking and sample-adaptive offset (SAO) filtering.
+The HEVC module decodes single-slice intra pictures to planar samples,
+including deblocking and sample-adaptive offset (SAO) filtering.
 
 ## Inspect a file
 
@@ -165,16 +165,16 @@ pub fn inspectBlocks(sps: *const heic.hevc.Sps, pps: *const heic.hevc.Pps,
 - `ctu.predictions[0..ctu.prediction_count]` includes prediction-only blocks.
   Each entry has an optional `block_index` into the coded blocks.
 - The traversal handles forced picture-edge splits, tiles, wavefront context
-  synchronization, transform skip and transquant bypass. It consumes SAO
-  syntax without applying filters. It requires independent segments and
+  synchronization, transform skip and transquant bypass. `ctu.sao` holds the
+  decoded offsets or a merge direction. Traversal requires independent segments and
   rejects PCM, separate planes, nonzero SPS range-extension flags,
   cross-component prediction and slice-enabled CU chroma QP adjustments.
   Discard the traversal on error.
 
-## Reconstruct samples
+## Decode a picture
 
 For a complete picture in one independent intra slice, pass the parsed SPS,
-PPS and slice to `heic.hevc.reconstruct`. For a HEIF grid, reconstruct each
+PPS and slice to `heic.hevc.decode`. For a HEIF grid, decode each
 coded tile separately. The caller controls allocation and can reuse storage.
 
 ```zig
@@ -184,7 +184,7 @@ pub fn inspectPixels(allocator: std.mem.Allocator, sps: *const heic.hevc.Sps,
     const storage = try allocator.alloc(u16, count);
     defer allocator.free(storage);
 
-    const frame = try heic.hevc.reconstruct(sps, pps, slice, storage);
+    const frame = try heic.hevc.decode(allocator, sps, pps, slice, storage);
     const y = frame.visible.y;
     std.debug.print("{d}x{d}, first luma sample {d}\n",
         .{ y.width, y.height, y.row(0)[0] });
@@ -199,8 +199,18 @@ in a `u16`. Monochrome pictures have null Cb and Cr planes.
 The reconstruction path supports 8–12 bits, planar, DC and angular prediction,
 inverse scaling, integer cosine and sine transforms, transform skip,
 transquant bypass and clipped residual addition. The traversal restrictions
-above also apply. In-loop filtering, HEIF grid assembly, orientation and RGB
-conversion remain outside this API.
+above also apply. HEIF grid assembly, orientation and RGB conversion remain
+outside this API.
+
+`decode` applies the filters enabled by the bitstream to the full coded
+picture before cropping. Deblocking processes vertical edges first, followed
+by horizontal edges. SAO then uses band or edge classification on the
+deblocked samples. The decoder respects HEVC tile boundaries and bypass
+flags. It uses the supplied allocator for temporary boundary and SAO maps
+and two sample rows, releasing them before return.
+
+For unfiltered samples, call `heic.hevc.reconstruct(sps, pps, slice, storage)`.
+This path needs no scratch allocator.
 
 ## Development
 
@@ -209,5 +219,7 @@ Tests run offline. The small x265 streams in `src/hevc/fixtures` cover a
 lossless 16×16 input with known residuals (`exact`), a 32×32 test pattern
 with mixed partitions (`rich`), two wavefront rows (`rows`), monochrome
 (`gray`), 4:2:2 (`yuv422p`), 10-bit 4:4:4 with scaling lists (`hd`) and
-12-bit 4:2:0 (`depth12`). Reconstruction tests compare plane checksums
-against FFmpeg output with `-skip_loop_filter all -apply_cropping 0`.
+12-bit 4:2:0 (`depth12`). Two additional streams isolate each filter
+(`deblock-only` and `sao-only`). Tests compare coded plane checksums against
+FFmpeg output with `-apply_cropping 0`. The unfiltered reference also uses
+`-skip_loop_filter all`.
