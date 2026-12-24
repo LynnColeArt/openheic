@@ -252,8 +252,14 @@ The default fast search stays serial.
 Each thread claims the next luma direction and evaluates all of its
 chroma choices together. For 8×8 coding units the encoder uses at most
 four threads for color and runs monochrome trials on the caller. Larger
-units can use the entire pool. A worker copies only the part of the
-reconstruction window reachable by the unit and its descendants.
+units can use the entire pool.
+
+The caller publishes one job per parallel coding unit and wakes the
+group once. Workers claim result slots and copy the immutable reference
+samples outside the unit while the caller searches its own directions.
+When the direction queue is empty, the caller closes unclaimed slots
+and waits for every claimed result. A late worker can join the next
+open job without delaying the current decision.
 
 Trials share the CABAC state immediately after equivalent mode headers.
 Luma has three rate classes (first most probable mode, other probable

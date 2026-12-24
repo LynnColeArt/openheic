@@ -204,3 +204,39 @@ shown below. Speedup is the ratio of the two medians.
 
 At seven threads the difference was small relative to run-to-run
 variation. This crop showed no clear wall-time gain at that setting.
+
+## Full-search scaling with a shared worker queue
+
+The baseline is `4608429` on a shared six-core, twelve-thread Linux
+host. In a separate instrumented run, the caller spent a median 35.6%
+of mode-selection wall time submitting work at four threads and 42.9%
+at seven. The corresponding medians for waiting after the caller's own
+search were 10.2% and 14.6%. These intervals include OS scheduling delays
+and overlap with useful worker computation. They are not CPU profiles.
+
+The same 160×160 crop has 400 small units and 125 larger units. With
+seven threads the old loop issued 400 × 3 + 125 × 6 = 1,950 individual
+worker notifications. The new loop makes 525 group wake calls. This
+counts dispatches, not kernel context switches. Workers prepare private
+prediction windows concurrently and the caller can withdraw unclaimed
+slots at the end of a search.
+
+Three ReleaseFast runs each used eleven pairs at four and seven threads,
+alternating version order within each thread count. The crop, QP and
+format match the previous experiment. Every output matched the baseline
+serial HEIC. With host load changing substantially, speedup here is the
+median of paired baseline/new time ratios, not the ratio of medians.
+
+| Run | Four threads | Seven threads | Seven-thread wins | Seven-thread median ms, old → new |
+|---|---:|---:|---:|---:|
+| 1 | 1.10× | 1.21× | 11/11 | 492.57 → 391.56 |
+| 2 | 1.04× | 0.97× | 3/11 | 204.76 → 207.18 |
+| 3 | 1.26× | 1.20× | 9/11 | 1,403.42 → 1,171.13 |
+| Combined | 1.07× | 1.18× | 23/33 | 492.57 → 391.56 |
+
+The median four-thread time divided by seven-thread time within each
+iteration rose from 1.04× to 1.10× across all 33 iterations. Four threads
+always ran first, so this scaling estimate is sensitive to load changes.
+The faster second run showed a small seven-thread regression. The results
+suggest the queue helps under contention, with no consistent improvement
+on a lightly loaded host. The default thread limit remains unchanged.

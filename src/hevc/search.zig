@@ -348,7 +348,7 @@ const Search = struct {
     lambda: u64,
     scratch: Tree = .{},
     plan: [21]Decision = undefined,
-    workers: []Worker = &.{},
+    pool: ?*Pool = null,
 
     fn components(s: *Search) []Window {
         return s.planes[0..if (s.fmt == 0) @as(usize, 1) else 3];
@@ -489,15 +489,7 @@ const Search = struct {
         const row = (r.y / 8) % 4;
         const col = (r.x / 8) % 4;
         var job = try Job.init(s, r, state.trial, state.left.modes[row], state.top.modes[col]);
-        const workers = s.workers[0..@min(threadLimit(r.size, s.fmt) - 1, s.workers.len)];
-        for (workers) |*worker| worker.submit(s, &job, r);
-        const local = if (workers.len == 0) s.evaluate(&job, r, false) else s.evaluate(&job, r, true);
-        for (workers) |*worker| worker.wait();
-        var result = try local;
-        for (workers) |*worker| {
-            const candidate = (try worker.result) orelse continue;
-            if (result == null or candidate.before(result.?, s.lambda)) result = candidate;
-        }
+        const result = if (s.pool) |pool| try pool.search(&job, r) else try s.evaluate(&job, r, false);
         const best = result.?;
         state.trial = best.trial;
         const u = best.unit;
@@ -654,31 +646,100 @@ const Result = struct {
     }
 };
 
-// A picture owns its workers. Only the caller allocates, updates the
-// coding tree and emits syntax. Each worker writes private trial state.
+// A positive count offers result slots in descending order. The caller
+// closes admission once the direction queue runs dry. A late wake can
+// only claim a currently open slot, never a pointer to a retired job.
+const Pool = struct {
+    io: std.Io,
+    parent: *Search,
+    workers: []Worker = &.{},
+    job: *Job = undefined,
+    region: Region = undefined,
+    available: std.atomic.Value(u32) = .init(0),
+
+    const stopping = std.math.maxInt(u32);
+
+    fn search(p: *Pool, job: *Job, r: Region) !?Result {
+        const s = p.parent;
+        const count = @min(threadLimit(r.size, s.fmt) - 1, p.workers.len);
+        if (count == 0) return s.evaluate(job, r, false);
+
+        p.submit(job, r, count);
+        const local = s.evaluate(job, r, true);
+        // Drain every claimed slot before propagating any trial error.
+        const completed = p.finish(count);
+        var result = try local;
+        for (completed) |*slot| {
+            const candidate = (try slot.result) orelse continue;
+            if (result == null or candidate.before(result.?, s.lambda)) result = candidate;
+        }
+        return result;
+    }
+
+    fn submit(p: *Pool, job: *Job, r: Region, count: usize) void {
+        p.job = job;
+        p.region = r;
+        p.available.store(@intCast(count), .release);
+        p.io.futexWake(u32, &p.available.raw, @intCast(count));
+    }
+
+    fn claim(p: *Pool) ?*Worker {
+        while (true) {
+            const n = p.available.load(.monotonic);
+            if (n == stopping) return null;
+            if (n == 0) {
+                p.io.futexWaitUncancelable(u32, &p.available.raw, 0);
+                continue;
+            }
+            if (p.available.cmpxchgWeak(n, n - 1, .acquire, .monotonic) == null)
+                return &p.workers[n - 1];
+        }
+    }
+
+    fn finish(p: *Pool, count: usize) []Worker {
+        const unused = p.available.swap(0, .monotonic);
+        const claimed = p.workers[unused..count];
+        for (claimed) |*slot| {
+            slot.done.waitUncancelable(p.io);
+            slot.done.reset();
+        }
+        return claimed;
+    }
+
+    fn stop(p: *Pool, allocator: std.mem.Allocator) void {
+        if (builtin.single_threaded or p.workers.len == 0) return;
+        p.available.store(stopping, .release);
+        p.io.futexWake(u32, &p.available.raw, stopping);
+        for (p.workers) |*worker| {
+            worker.thread.join();
+            allocator.free(worker.caches);
+        }
+    }
+};
+
 const Worker = struct {
     thread: std.Thread = undefined,
-    io: std.Io,
-    ready: std.Io.Event = .unset,
+    // Completion slots are indexed by claim, independent of which
+    // thread owns the private search scratch below.
     done: std.Io.Event = .unset,
-    job: ?*Job = null,
-    region: Region = undefined,
     result: std.mem.Allocator.Error!?Result = undefined,
     search: Search,
     caches: []BlockCache = undefined,
     rows: [3][96 * 33]u16 = undefined,
 
-    fn run(w: *Worker) void {
-        while (true) {
-            w.ready.waitUncancelable(w.io);
-            w.ready.reset();
-            const job = w.job orelse return;
-            w.result = w.search.evaluate(job, w.region, true);
-            w.done.set(w.io);
+    fn run(w: *Worker, pool: *Pool) void {
+        while (pool.claim()) |slot| {
+            // A worker may arrive after all 35 directions were claimed.
+            const job = pool.job;
+            slot.result = if (job.next.load(.monotonic) < 35)
+                w.search.evaluate(job, w.prepare(pool.parent, pool.region), true)
+            else
+                null;
+            slot.done.set(pool.io);
         }
     }
 
-    fn submit(w: *Worker, parent: *Search, job: *Job, r: Region) void {
+    fn prepare(w: *Worker, parent: *Search, r: Region) Region {
         // Rebase by whole CTUs so cache coordinates and Morton positions
         // remain stable. Include the left neighbor and upper-right extension.
         const base = (r.x / 32 * 32) -| 32;
@@ -695,39 +756,35 @@ const Worker = struct {
             const left = x -| 1;
             const right = @min(src.rec.width, x + 2 * r.size / src.dx);
             const bottom = @min(src.rec.height, y + 2 * r.size / src.dy);
-            for (y - 1..bottom) |j| {
+            // The caller is already searching the interior. Copy only
+            // the immutable exterior. Each trial clears its own interior.
+            @memcpy(dst.rec.row(y - 1)[left - off .. right - off], src.rec.row(y - 1)[left..right]);
+            const end = x + r.size / src.dx;
+            const last = y + r.size / src.dy;
+            for (y..last) |j| {
+                if (x != 0) dst.rec.row(j)[left - off] = src.rec.row(j)[left];
+                @memcpy(dst.rec.row(j)[end - off .. right - off], src.rec.row(j)[end..right]);
+            }
+            for (last..bottom) |j| {
                 @memcpy(dst.rec.row(j)[left - off .. right - off], src.rec.row(j)[left..right]);
             }
         }
-        w.job = job;
-        w.region = r;
-        w.region.x -= base;
-        w.ready.set(w.io);
+        var local = r;
+        local.x -= base;
+        return local;
     }
 
-    fn wait(w: *Worker) void {
-        w.done.waitUncancelable(w.io);
-        w.done.reset();
-    }
-
-    fn stop(w: *Worker, allocator: std.mem.Allocator) void {
-        if (builtin.single_threaded) unreachable;
-        w.job = null;
-        w.ready.set(w.io);
-        w.thread.join();
-        allocator.free(w.caches);
-    }
-
-    fn start(w: *Worker, parent: *Search, io: std.Io, allocator: std.mem.Allocator) !bool {
+    fn start(w: *Worker, pool: *Pool, allocator: std.mem.Allocator) !bool {
         if (builtin.single_threaded) return false;
-        w.* = .{ .io = io, .search = .{ .fmt = parent.fmt, .height = parent.height, .lambda = parent.lambda } };
+        const parent = pool.parent;
+        w.* = .{ .search = .{ .fmt = parent.fmt, .height = parent.height, .lambda = parent.lambda } };
         for (w.search.components(), parent.components(), 0..) |*dst, src, k| {
             dst.* = src;
             dst.rec.samples = &w.rows[k];
             dst.rec.stride = 96;
         }
         w.caches = try w.search.attachCaches(allocator);
-        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{w}) catch {
+        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{ w, pool }) catch {
             allocator.free(w.caches);
             return false;
         };
@@ -783,16 +840,18 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
     }
     const caches = try search.attachCaches(stream.allocator);
     defer stream.allocator.free(caches);
-    // Use the threaded backend only for event waits and wakes. No I/O
+    // Use the threaded backend only for futex waits and wakes. No I/O
     // pool, signal handler installation or shared allocator is required.
     var events: std.Io.Threaded = .init_single_threaded;
     const workers = try stream.allocator.alloc(Worker, threadCount(threads, l) - 1);
     defer stream.allocator.free(workers);
-    defer for (search.workers) |*worker| worker.stop(stream.allocator);
+    var pool = Pool{ .parent = &search, .io = events.io() };
+    defer pool.stop(stream.allocator);
     for (workers, 0..) |*worker, i| {
-        if (!try worker.start(&search, events.io(), stream.allocator)) break;
-        search.workers = workers[0 .. i + 1];
+        if (!try worker.start(&pool, stream.allocator)) break;
+        pool.workers = workers[0 .. i + 1];
     }
+    if (pool.workers.len != 0) search.pool = &pool;
     // Split context crosses CTU rows. The luma MPM above a CTU is DC.
     var above: [8192]u8 = @splat(0);
     var y: usize = 0;
@@ -803,7 +862,7 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
         while (x < l.width) : (x += 32) {
             const r = Region{ .x = x, .y = y, .size = 32 };
             for (caches) |*cache| cache.reset();
-            for (search.workers) |*worker| {
+            for (pool.workers) |*worker| {
                 for (worker.caches) |*cache| cache.reset();
             }
             const top = above[x / 8 ..][0..4];
@@ -1112,4 +1171,27 @@ test "equal costs favor the earliest syntax pair even when a later mode finishes
     try std.testing.expect(early.before(late, s.lambda));
     try std.testing.expect(!late.before(early, s.lambda));
     try std.testing.expect((try s.evaluate(&job, r, true)) == null);
+}
+
+test "pool closes unclaimed slots and reuses completed slots" {
+    var io: std.Io.Threaded = .init_single_threaded;
+    var parent: Search = undefined;
+    var workers: [3]Worker = undefined;
+    for (&workers) |*w| w.done = .unset;
+    var pool = Pool{ .io = io.io(), .parent = &parent, .workers = &workers };
+    var job: Job = undefined;
+    const r = Region{ .x = 0, .y = 0, .size = 16 };
+    // Simulate delayed workers without relying on timing or CPU count.
+    for ([_]usize{ 0, 2, 3, 1 }) |started| {
+        pool.submit(&job, r, workers.len);
+        for (0..started) |i| {
+            const slot = pool.claim().?;
+            try std.testing.expect(slot == &workers[workers.len - i - 1]);
+            slot.done.set(pool.io);
+        }
+        const completed = pool.finish(workers.len);
+        try std.testing.expectEqual(started, completed.len);
+        try std.testing.expectEqual(0, pool.available.load(.monotonic));
+        for (completed) |*slot| try std.testing.expect(!slot.done.isSet());
+    }
 }
