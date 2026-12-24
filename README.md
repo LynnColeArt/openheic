@@ -382,6 +382,16 @@ its neighbors. The rolling buffer holds up to 17 rows per plane in fast
 search and 33 in full search. Deblocking is enabled for lossy output.
 The stream contains one picture. Use `heic.encode` above for a complete file.
 
+### Integer transform acceleration
+
+The encoder and decoder use Zig SIMD vectors for the forward and inverse
+4×4 sine transform and the 4×4 through 32×32 cosine transforms. The build
+target determines the vector width. The kernels process four or eight
+lines at a time and fall back to scalar arithmetic when the target lacks
+four 32-bit lanes. Each pass rounds and clips to signed 16-bit samples
+at the same point as the scalar implementation. No runtime CPU detection
+or extra input alignment is required.
+
 ## Extract a depth map
 
 ```zig
