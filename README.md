@@ -2,8 +2,8 @@
 
 A native Zig library for HEIC still images. The HEIF container parser indexes
 items and locates compressed image data without copying it.
-The HEVC module parses parameter sets and intra-slice headers and decodes
-CABAC bins. Pixel reconstruction and encoding are planned.
+The HEVC module decodes intra slices through prediction modes and signed
+quantized coefficients. Pixel reconstruction and encoding are planned.
 
 ## Inspect a file
 
@@ -131,10 +131,47 @@ pub fn firstLumaSao(slice: *const heic.hevc.IntraSlice) !?bool {
 
 Use `decision` for adaptive bins, `bypass` or `bypassBits` for equal-probability
 bins and `terminate` for termination bins. Discard the decoder on a read error.
-The caller still chooses the sequence of bins and contexts. General coding
-tree traversal, residual decoding and filtering are outside this API.
+
+## Walk coding trees
+
+Use `heic.hevc.intra.Traversal` to decode an independent I slice one coding
+tree unit (CTU) at a time. Keep the SPS, PPS and slice data alive and unchanged
+during traversal. Reuse the same output buffer for each call.
+
+```zig
+pub fn inspectBlocks(sps: *const heic.hevc.Sps, pps: *const heic.hevc.Pps,
+    slice: *const heic.hevc.IntraSlice) !void {
+    const intra = heic.hevc.intra;
+    var walk = try intra.Traversal.init(sps, pps, slice);
+    var ctu: intra.Ctu = undefined;
+    while (try walk.next(&ctu)) {
+        for (ctu.blocks[0..ctu.block_count]) |block| {
+            const levels = ctu.coefficients(block);
+            std.debug.print("{s} ({d}, {d}) mode {d}, first level {d}\n",
+                .{ @tagName(block.plane), block.x, block.y, block.mode, levels[0] });
+        }
+    }
+}
+```
+
+- `ctu.units[0..ctu.unit_count]` contains leaf coding units in decoding order.
+  Positions use luma samples. Mode 0 is planar, 1 is DC and 2–34 are angular.
+  NxN luma partitions use top-left, top-right, bottom-left, bottom-right order.
+  Subsampled chroma shares the first chroma mode across all four partitions.
+- `ctu.blocks[0..ctu.block_count]` contains only coded transform blocks.
+  Each block identifies its coding unit by `unit_index`. Coordinates are in
+  that plane's samples. The signed levels are in row-major order before
+  inverse quantization and inverse transform. They expire on buffer reuse.
+- The traversal handles forced picture-edge splits, tiles, wavefront context
+  synchronization, transform skip and transquant bypass. It consumes SAO
+  syntax without applying filters. It requires independent segments and
+  rejects PCM, separate planes, nonzero SPS range-extension flags,
+  cross-component prediction and slice-enabled CU chroma QP adjustments.
+  Discard the traversal on error.
 
 ## Development
 
 Run `zig build test` and `zig build test -Doptimize=ReleaseSafe`.
-The tests construct their own containers and require no downloaded samples.
+Tests run offline. The small x265 streams in `src/hevc/fixtures` cover a
+lossless 16×16 input with known residuals (`exact`), a 32×32 test pattern
+with mixed partitions (`rich`) and two wavefront rows (`rows`).

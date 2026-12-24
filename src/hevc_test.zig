@@ -202,10 +202,8 @@ test "dependent segment with wavefront entry and extension" {
 
 // x265, 16x16 YUV 4:2:0 with all planes at 128, SAO off, one 16x16 CTU.
 test "decode a complete flat intra CTU through end_of_slice_segment_flag" {
-    const seq = try h.Nal.parse("\x42\x01\x01\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x1e\xa0\x88\x45\x96\x56\x6a\xbc\x2f\x01\x68\x08\x00\x00\x03\x00\x08\x00\x00\x03\x00\xc8\x40");
-    const pic = try h.Nal.parse("\x44\x01\xc1\x71\xa1\x12");
-    const frame = try h.Nal.parse("\x28\x01\xac\xf8\xd5\xcf\x80");
-    const sl = try frame.intraSlice(&try seq.sps(), &try pic.pps());
+    const flat = try flatPicture();
+    const sl = flat.slice;
     const qp = sl.independent.?.qp;
     try t.expectEqual(23, qp);
     var ctx = h.cabac.IntraContexts.init(qp);
@@ -261,4 +259,145 @@ test "wavefront CRA substream lengths agree with FFmpeg trace_headers" {
     var parts = sl.substreams();
     for ([_]usize{ 1505, 723, 641 }) |len| try t.expectEqual(len, (try parts.next()).?.len);
     try t.expect(try parts.next() == null);
+}
+
+const Picture = struct {
+    s: h.Sps,
+    p: h.Pps,
+    slice: h.IntraSlice,
+
+    fn parse(bytes: []const u8) !Picture {
+        var it = h.AnnexB{ .rest = bytes };
+        _ = try it.next();
+        const s = try (try it.next()).?.sps();
+        const p = try (try it.next()).?.pps();
+        const frame = (try it.next()).?;
+        return .{ .s = s, .p = p, .slice = try frame.intraSlice(&s, &p) };
+    }
+
+    fn walk(pic: *const Picture) !h.intra.Traversal {
+        return h.intra.Traversal.init(&pic.s, &pic.p, &pic.slice);
+    }
+};
+
+test "lossless bypass recovers every signed Y Cb Cr residual in raster order" {
+    const pic = try Picture.parse(@embedFile("hevc/fixtures/exact.265"));
+    var it = try pic.walk();
+    var ctu: h.intra.Ctu = undefined;
+    try t.expect(try it.next(&ctu));
+    try t.expectEqual(1, ctu.unit_count);
+    try t.expect(ctu.units[0].bypass);
+    try t.expectEqual(3, ctu.block_count);
+    try t.expectEqual(.y, ctu.blocks[0].plane);
+    try t.expectEqual(.cb, ctu.blocks[1].plane);
+    try t.expectEqual(.cr, ctu.blocks[2].plane);
+
+    // The sole CU has no available neighbors. The predictor is 128 on
+    // every plane. These are the original sample differences from 128.
+    var expected = [_]i16{0} ** 384;
+    const positions = [_]usize{ 0, 1, 5, 35, 54, 99, 124, 165, 199, 250, 260, 322 };
+    const deltas = [_]i16{ 1, -2, 10, -90, 2, 120, -3, -4, 3, 20, 3, -7 };
+    for (positions, deltas) |i, v| expected[i] = v;
+    try t.expectEqualSlices(i16, &expected, ctu.levels[0..ctu.level_count]);
+    try t.expect(!try it.next(&ctu));
+}
+
+test "NxN luma partitions, directional scans and shared 4:2:0 chroma" {
+    const pic = try Picture.parse(@embedFile("hevc/fixtures/rich.265"));
+    var it = try pic.walk();
+    var ctu: h.intra.Ctu = undefined;
+    try t.expect(try it.next(&ctu));
+    try t.expectEqual(10, ctu.unit_count);
+    try t.expectEqual(43, ctu.block_count);
+    const cu = ctu.units[0];
+    try t.expect(cu.nxn);
+    try t.expectEqualSlices(u8, &.{ 0, 10, 26, 10 }, &cu.luma);
+    try t.expectEqual(10, cu.chroma[0]);
+    try t.expectEqual(1, cu.qp_delta.?);
+    for (ctu.blocks[0..6]) |b| try t.expectEqual(0, b.unit_index);
+    try t.expectEqual(.cb, ctu.blocks[4].plane);
+    try t.expectEqual(.cr, ctu.blocks[5].plane);
+    try t.expectEqualSlices(i16, &.{ 5, 0, -2, 0, -2, -1, 2, 0, -1, 2, -1, -1, 2, -2, 0, 1 }, ctu.coefficients(ctu.blocks[3]));
+    try t.expect(!try it.next(&ctu));
+}
+
+test "wavefront reinitializes arithmetic state and restores probability models" {
+    const pic = try Picture.parse(@embedFile("hevc/fixtures/rows.265"));
+    try t.expectEqual(1, pic.slice.entry_count);
+    var it = try pic.walk();
+    var ctu: h.intra.Ctu = undefined;
+    for (0..8) |i| {
+        try t.expect(try it.next(&ctu));
+        try t.expectEqual(i % 4 * 64, ctu.x);
+        try t.expectEqual(i / 4 * 64, ctu.y);
+        try t.expectEqual(4, ctu.unit_count);
+        try t.expectEqual(@as(usize, @intFromBool(i == 0)), ctu.block_count);
+    }
+    try t.expect(!try it.next(&ctu));
+}
+
+test "forced edge splits cover coded dimensions without touching padding" {
+    const pic = try Picture.parse(stream);
+    var it = try pic.walk();
+    var ctu: h.intra.Ctu = undefined;
+    var area: usize = 0;
+    var count: usize = 0;
+    while (try it.next(&ctu)) {
+        if (count == 0) {
+            try t.expectEqual(-224, ctu.coefficients(ctu.blocks[0])[0]);
+            try t.expectEqual(-5, ctu.units[0].qp_delta.?);
+        }
+        for (ctu.units[0..ctu.unit_count]) |cu| {
+            try t.expect(cu.x + cu.size <= 72 and cu.y + cu.size <= 56);
+            area += cu.size * cu.size;
+        }
+        count += 1;
+    }
+    try t.expectEqual(6, count);
+    try t.expectEqual(72 * 56, area);
+}
+
+test "truncated residuals and invalid tile layouts return errors" {
+    var pic = try Picture.parse(@embedFile("hevc/fixtures/rich.265"));
+    pic.slice.data = pic.slice.data[0..10];
+    var it = try pic.walk();
+    var ctu: h.intra.Ctu = undefined;
+    try t.expectError(error.Truncated, it.next(&ctu));
+    pic.p.columns = 2;
+    try t.expectError(error.InvalidTileLayout, pic.walk());
+    pic.slice.independent = null;
+    try t.expectError(error.DependentSegment, pic.walk());
+}
+
+fn flatPicture() !Picture {
+    const seq = try h.Nal.parse("\x42\x01\x01\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x1e\xa0\x88\x45\x96\x56\x6a\xbc\x2f\x01\x68\x08\x00\x00\x03\x00\x08\x00\x00\x03\x00\xc8\x40");
+    const pic = try h.Nal.parse("\x44\x01\xc1\x71\xa1\x12");
+    const frame = try h.Nal.parse("\x28\x01\xac\xf8\xd5\xcf\x80");
+    const s = try seq.sps();
+    const p = try pic.pps();
+    return .{ .s = s, .p = p, .slice = try frame.intraSlice(&s, &p) };
+}
+
+test "four single-CTU tiles restart CABAC and neighbor availability" {
+    var pic = try flatPicture();
+    pic.s.coded_width = 32;
+    pic.s.coded_height = 32;
+    pic.p.tiles = true;
+    pic.p.columns = 2;
+    pic.p.rows = 2;
+    pic.slice.entry_count = 3;
+    pic.slice.offset_bits = 2;
+    pic.slice.offsets = .{ .bytes = "\xa8" }; // three distances of three bytes
+    // Nonfinal tiles signal end_of_slice_segment=0, end_of_subset=1.
+    pic.slice.data = "\xd5\xce\x80" ** 3 ++ "\xd5\xcf\x80";
+    var it = try pic.walk();
+    var ctu: h.intra.Ctu = undefined;
+    for (0..4) |i| {
+        try t.expect(try it.next(&ctu));
+        try t.expectEqual(16 * (i % 2), ctu.x);
+        try t.expectEqual(16 * (i / 2), ctu.y);
+        try t.expectEqual(1, ctu.unit_count);
+        try t.expectEqual(0, ctu.block_count);
+    }
+    try t.expect(!try it.next(&ctu));
 }

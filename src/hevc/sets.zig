@@ -196,6 +196,12 @@ pub const Sps = struct {
     luma_depth: u32 = 8,
     chroma_depth: u32 = 8,
     log2_poc_lsb: u32 = 0,
+    log2_min_cb: u32 = 3,
+    log2_min_tb: u32 = 2,
+    log2_max_tb: u32 = 5,
+    intra_depth: u32 = 0,
+    pcm: bool = false,
+    range_flags: u32 = 0,
     log2_ctb_size: u32 = 0,
     short_term_count: u32 = 0,
     short_term_sizes: [64]u8 = @splat(0),
@@ -247,16 +253,19 @@ pub fn sps(input: Bits) !Sps {
     s.log2_poc_lsb = 4 + try b.ue(12);
     try ordering(&b, layers);
     const min_cb = 3 + try b.ue(3);
+    s.log2_min_cb = min_cb;
     s.log2_ctb_size = min_cb + try b.ue(6 - min_cb);
     if (s.log2_ctb_size < 4) return error.InvalidSyntax;
     const min_tb = 2 + try b.ue(min_cb - 3);
-    _ = try b.ue(@min(5, s.log2_ctb_size) - min_tb);
+    s.log2_min_tb = min_tb;
+    s.log2_max_tb = min_tb + try b.ue(@min(5, s.log2_ctb_size) - min_tb);
     _ = try b.ue(s.log2_ctb_size - min_tb);
-    _ = try b.ue(s.log2_ctb_size - min_tb);
+    s.intra_depth = try b.ue(s.log2_ctb_size - min_tb);
     if (try b.flag() and try b.flag()) try scalingList(&b);
     try b.skip(1); // asymmetric motion partitions
     s.sao = try b.flag();
-    if (try b.flag()) {
+    s.pcm = try b.flag();
+    if (s.pcm) {
         try b.skip(8);
         _ = try b.ue(3);
         _ = try b.ue(3);
@@ -275,7 +284,7 @@ pub fn sps(input: Bits) !Sps {
     if (try b.flag()) {
         const range = try b.flag();
         if (try b.read(7) != 0) return error.UnsupportedExtension;
-        if (range) try b.skip(9);
+        if (range) s.range_flags = try b.read(9);
     }
     try b.finish();
     return s;
@@ -291,6 +300,8 @@ pub const Pps = struct {
     cabac_init_present: bool,
     initial_qp: i32 = 26,
     constrained_intra: bool = false,
+    max_skip_log: u32 = 2,
+    cross_component: bool = false,
     transform_skip: bool = false,
     cu_qp_delta_depth: ?u32 = null,
     cb_qp_offset: i32 = 0,
@@ -302,6 +313,8 @@ pub const Pps = struct {
     entropy_sync: bool = false,
     columns: u32 = 1,
     rows: u32 = 1,
+    column_widths: [19]u32 = @splat(0),
+    row_heights: [21]u32 = @splat(0),
     uniform_spacing: bool = true,
     loop_filter_across_tiles: bool = true,
     loop_filter_across_slices: bool = false,
@@ -341,7 +354,8 @@ pub fn pps(input: Bits) !Pps {
         p.rows += try b.ue(21);
         p.uniform_spacing = try b.flag();
         if (!p.uniform_spacing) {
-            for (0..p.columns + p.rows - 2) |_| _ = try b.ue(65534);
+            for (p.column_widths[0 .. p.columns - 1]) |*v| v.* = 1 + try b.ue(65534);
+            for (p.row_heights[0 .. p.rows - 1]) |*v| v.* = 1 + try b.ue(65534);
         }
         p.loop_filter_across_tiles = try b.flag();
     }
@@ -362,8 +376,8 @@ pub fn pps(input: Bits) !Pps {
         const range = try b.flag();
         if (try b.read(7) != 0) return error.UnsupportedExtension;
         if (range) {
-            if (p.transform_skip) _ = try b.ue(3);
-            try b.skip(1);
+            if (p.transform_skip) p.max_skip_log = 2 + try b.ue(3);
+            p.cross_component = try b.flag();
             p.chroma_qp_list = try b.flag();
             if (p.chroma_qp_list) {
                 _ = try b.ue(3);

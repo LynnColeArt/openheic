@@ -1,4 +1,5 @@
 //! HEVC framing and single-layer parameter sets. All byte slices borrow their source.
+pub const intra = @import("hevc/intra.zig");
 const std = @import("std");
 const Reader = @import("bmff.zig").Reader;
 const Bits = @import("hevc/bits.zig");
