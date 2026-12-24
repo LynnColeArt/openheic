@@ -20,7 +20,7 @@ pub const Options = struct {
     search: hevc.Search = .fast,
     /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
-    /// Optional Linux CPU placement for full search, including auxiliary layers.
+    /// Optional CPU placement (advisory on macOS) for full search, including auxiliary layers.
     affinity: ?hevc.CpuAffinity = null,
     compression: hevc.Compression = .lossless,
     chroma_qp_offset: i8 = 0,

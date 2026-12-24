@@ -249,7 +249,7 @@ The default fast search stays serial.
   directions. Single-threaded builds always run serially. If the OS
   cannot start a worker, encoding continues with the threads available.
 
-### Optional CPU placement on Linux
+### Optional CPU placement
 
 By default, `.affinity = null` leaves CPU placement to the OS. The
 `.fast` search ignores affinity. For two competing full-search encoders
@@ -271,32 +271,57 @@ defer allocator.free(bytes);
 The same `heic.CpuAffinity` option works with `encode` and
 `hevc.encodeIntra`. It covers the caller and helpers during full search
 for each tile, including alpha and depth. OpenHEIC restores the caller's
-mask after each search, including error exits.
+mask or affinity tag after each search, including error exits.
+
+#### Linux and Windows
 
 - `.cores_first` (the default inside `.affinity = .{}`) pins each participant
   to a distinct logical CPU. Automatic sizing uses up to one thread per
   physical core. An explicit higher limit can use SMT siblings after
   every selected core has a thread.
-- `.shared` lets Linux schedule the caller and helpers anywhere in the
+- `.shared` lets the OS schedule the caller and helpers anywhere in the
   selected set. For example, `.affinity = .{ .placement = .shared,
   .cpus = &.{ 2, 4, 6 } }` restricts search to those logical CPUs. Both
   modes cap threads at the number of selected logical CPUs.
 - `.cpus` defaults to the caller's allowed CPUs. An explicit list is a
   set, with no duplicates, and must be a nonempty subset of that mask.
-  Linux CPU IDs 0–1023 are supported.
+  Linux supports IDs 0–1023. Windows uses group-zero processor numbers
+  that fit in a native affinity mask.
 - `.partitions` defaults to 1. Cores are ordered by their first allowed
   CPU and assigned round-robin to zero-based partitions. All selected
   siblings of a core stay together. Use identical CPU sets and partition
   counts across jobs. The application assigns the indices and there is
   no global reservation of cores.
 
-Core-first placement and partitioning read Linux sysfs
-`topology/thread_siblings_list` once per selected CPU per layer.
-Shared placement with a single partition needs no topology files.
+For core-first placement and partitioning, Linux reads sysfs
+`topology/thread_siblings_list` and Windows queries
+[processor core records](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex).
+Shared placement with a single partition skips core discovery.
+Windows placement requires one active processor group because
+[GetThreadGroupAffinity](https://learn.microsoft.com/en-us/windows/win32/api/processtopologyapi/nf-processtopologyapi-getthreadgroupaffinity)
+can only snapshot the caller's primary group. On multi-group machines,
+leave `.affinity` unset.
+
+#### macOS
+
+Leave `.cpus` null. Explicit CPU IDs return `UnsupportedAffinity`.
+Partitions divide the worker budget using `hw.physicalcpu` and
+`hw.logicalcpu`. Automatic sizing uses physical cores for `.cores_first`
+and logical CPUs for `.shared`. Each partition's logical count caps
+explicit thread requests. macOS chooses the actual CPUs, so competing
+encoders may run on overlapping cores.
+
+Where supported, OpenHEIC requests [Mach affinity hints](https://developer.apple.com/library/archive/releasenotes/Performance/RN-AffinityAPI/index.html).
+Shared workers use the same cache-locality tag within a partition.
+Core-first workers use distinct tags. Tags are scoped to the task.
+When the kernel disables or lacks the policy, only worker sizing applies.
+
+#### Placement errors
+
 Explicit requests fail on unsupported systems (`UnsupportedAffinity`),
 invalid sets or partitions (`InvalidAffinity`, `CpuNotAllowed`), unavailable
 topology (`TopologyUnavailable`) or failed OS affinity operations
-(`AffinityUnavailable`). If Linux cannot restore the original mask,
+(`AffinityUnavailable`). If restoring the caller's placement fails,
 `AffinityRestoreFailed` takes precedence over the encode error.
 
 Use the [paired benchmark](tools/benchmarks.md#in-library-cpu-placement)

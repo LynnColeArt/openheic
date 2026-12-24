@@ -832,12 +832,12 @@ const Worker = struct {
 
     // Startup finishes before the first job, so the completion event
     // can also acknowledge a requested binding without another barrier.
-    pin_failed: bool = false,
+    placement_failed: bool = false,
 
-    fn run(w: *Worker, pool: *Pool, cpu: ?u16) void {
-        if (cpu) |id| {
-            affinity.pin(id) catch {
-                w.pin_failed = true;
+    fn run(w: *Worker, pool: *Pool, binding: ?affinity.Binding) void {
+        if (binding) |placement| {
+            placement.apply() catch {
+                w.placement_failed = true;
                 w.done.set(pool.io);
                 return;
             };
@@ -890,7 +890,7 @@ const Worker = struct {
         return local;
     }
 
-    fn start(w: *Worker, pool: *Pool, allocator: std.mem.Allocator, cpu: ?u16) !bool {
+    fn start(w: *Worker, pool: *Pool, allocator: std.mem.Allocator, binding: ?affinity.Binding) !bool {
         if (builtin.single_threaded) return false;
         const parent = pool.parent;
         w.* = .{ .search = .{ .fmt = parent.fmt, .height = parent.height, .lambda = parent.lambda } };
@@ -900,7 +900,7 @@ const Worker = struct {
             dst.rec.stride = 96;
         }
         w.caches = try w.search.attachCaches(allocator);
-        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{ w, pool, cpu }) catch {
+        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{ w, pool, binding }) catch {
             allocator.free(w.caches);
             return false;
         };
@@ -925,16 +925,16 @@ fn threadCount(requested: u8, layout: enc.Layout, plan: ?*const affinity.Plan) u
 
 pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8, plan: ?*const affinity.Plan) !void {
     const placement = plan orelse return encodePicture(stream, pic, l, qp, offset, threads, null);
-    const original = try affinity.current();
-    if (!placement.group.subsetOf(original)) return error.CpuNotAllowed;
-    // Capture errors until all workers have joined and the original mask
+    const scope = try affinity.Scope.capture(placement);
+    // Capture errors until all workers have joined and the original placement
     // has been restored, including on partial startup and allocation failure.
-    const result = encodePicture(stream, pic, l, qp, offset, threads, placement);
-    try affinity.restore(original);
+    const result = encodePicture(stream, pic, l, qp, offset, threads, &scope);
+    try scope.finish();
     return result;
 }
 
-fn encodePicture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8, plan: ?*const affinity.Plan) !void {
+fn encodePicture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8, scope: ?*const affinity.Scope) !void {
+    const plan = if (scope) |ctx| ctx.plan else null;
     var a = write.Arithmetic{ .stream = stream };
     var c = Contexts.init(qp orelse 26);
     var search = Search{ .height = l.height, .fmt = l.format, .lambda = multiplier(qp, pic.y.depth) };
@@ -974,25 +974,23 @@ fn encodePicture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, o
     defer stream.allocator.free(workers);
     var pool = Pool{ .parent = &search, .io = events.io() };
     defer pool.stop(stream.allocator);
-    // Shared masks are inherited at spawn. In pinned mode each worker
-    // binds itself, leaving the caller free to start the remaining workers.
-    const pinned = plan != null and plan.?.pinned;
-    if (plan) |p| if (!p.pinned) try affinity.bind(p.group);
+    const caller = if (scope) |ctx| ctx.binding(0) else null;
+    const inherit = if (scope) |ctx| ctx.inherited() else false;
+    if (inherit) if (caller) |binding| try binding.apply();
     for (workers, 0..) |*worker, i| {
-        const cpu = if (pinned) plan.?.pins[i + 1] else null;
-        if (!try worker.start(&pool, stream.allocator, cpu)) break;
+        const binding = if (scope) |ctx| ctx.binding(i + 1) else null;
+        if (!try worker.start(&pool, stream.allocator, binding)) break;
         pool.workers = workers[0 .. i + 1];
     }
-    if (pinned) {
-        // Let all workers bind concurrently. No result slot may be used
-        // until every startup notification has been consumed.
-        try affinity.pin(plan.?.pins[0]);
+    if (!inherit) if (caller) |binding| {
+        try binding.apply();
+        // Consume explicit placement acknowledgements before reusing done.
         for (pool.workers) |*worker| {
             worker.done.waitUncancelable(pool.io);
             worker.done.reset();
-            if (worker.pin_failed) return error.AffinityUnavailable;
+            if (worker.placement_failed) return error.AffinityUnavailable;
         }
-    }
+    };
     if (pool.workers.len != 0) {
         pool.initSchedules();
         search.pool = &pool;

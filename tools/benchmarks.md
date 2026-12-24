@@ -423,13 +423,16 @@ one physical core need not perform like two separate cores.
 Use the current benchmark driver and library. With `--affinity`, the
 two processes start with the same allowed CPU set. Omit `--cpus` to
 inherit the launching process's set, or supply two identical masks.
-Select two or three policies for comparison.
+Select two or three policies for comparison. Omit the Linux-specific
+`--cpus` option on Windows and macOS. The descriptions below cover Linux
+and single-group Windows. On [macOS](../README.md#macos), split policies
+divide the worker budget and request advisory placement where available.
 
 - `inherit` leaves affinity unset.
 - `cores_first` pins both encoders independently over the same cores.
   They can compete for the same CPU, particularly at low thread limits.
 - `split_shared` gives each encoder one of two disjoint core groups and
-  lets Linux place its threads within the group.
+  lets the OS place its threads within the group.
 - `split_cores_first` also assigns disjoint groups, then pins the caller
   and helpers to individual CPUs, filling distinct cores first.
 

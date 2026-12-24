@@ -32,7 +32,7 @@ pub const Options = struct {
     search: Search = .fast,
     /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
-    /// Optional Linux CPU placement for full search, including auxiliary layers.
+    /// Optional CPU placement (advisory on macOS) for full search, including auxiliary layers.
     affinity: ?affinity.CpuAffinity = null,
     compression: Compression = .lossless,
     /// Applied to both chroma planes before HEVC chroma QP mapping.
