@@ -85,6 +85,32 @@ Output is a still image (`heix`, compatible with `mif1`) with 32-bit
 box sizes and item offsets. The writer supports one primary and at most
 one auxiliary depth image. It does not generate grids or alpha items.
 
+### Checking lossless output with libheif
+
+Compare decoded planes at their original bit depth, range and chroma
+subsampling. For the same operation in openheic, use `decodePlanes`.
+
+[libheif 1.17.6](https://github.com/strukturag/libheif/blob/v1.17.6/libheif/context.cc#L1389-L1409)
+routes YCbCr through RGB even when the caller requests YCbCr. Clipping
+and rounding can change samples. Asking for the original subsampling
+alone cannot undo that conversion.
+
+With libheif 1.23.7, allocate decoding options, check that their version
+is at least 10, leave `output_image_nclx_profile` null and enable
+[`output_image_nclx_profile_passthrough`](https://github.com/strukturag/libheif/blob/v1.23.7/libheif/api/libheif/heif_decoding.h#L138-L158).
+Request the original colorspace and chroma format. Respect each plane's
+byte stride when comparing samples.
+
+The optional [interop test](tools/libheif_test.zig) checks full and limited
+range 4:2:0 with nonlinear depth at 8, 10 and 12 bits. It requires libheif
+1.23.7 headers and a matching library with an HEVC decoder. Set `prefix`
+to that installation's root and run from the repository root.
+
+```sh
+zig test -lc -I"$prefix/include" -L"$prefix/lib" -rpath "$prefix/lib" -lheif \
+  --dep openheic -Mroot=tools/libheif_test.zig -Mopenheic=src/root.zig
+```
+
 ## Encode a lossless HEVC picture
 
 `heic.hevc.encodeLossless` accepts the same `Picture` returned by
