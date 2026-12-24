@@ -1,3 +1,4 @@
+pub const hevc = @import("hevc.zig");
 const std = @import("std");
 const bmff = @import("bmff.zig");
 pub const ParseError = bmff.ParseError;
@@ -46,4 +47,8 @@ test "reject malformed sizes and brand lists" {
 
 test {
     _ = @import("container_test.zig");
+}
+
+test {
+    _ = @import("hevc_test.zig");
 }

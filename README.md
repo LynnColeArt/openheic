@@ -1,8 +1,9 @@
 # openheic
 
 A native Zig library for HEIC still images. The HEIF container parser indexes
-items and locates compressed image data without copying it. Pixel decoding
-and encoding are planned.
+items and locates compressed image data without copying it.
+The HEVC parser reads parameter sets and slice prefixes. Pixel decoding and
+encoding are planned.
 
 ## Inspect a file
 
@@ -52,6 +53,51 @@ item-relative construction. It checks byte bounds, target IDs and grid
 counts. It does not validate codec payloads, enforce all brand requirements,
 apply transformations or traverse derived-image graphs. Consumers interpreting
 derived images must handle cycles and unsupported essential properties.
+
+## HEVC bitstreams
+
+For a coded item, read its decoder configuration and iterate the parameter
+sets. For a HEIF grid, do this on each coded tile.
+
+```zig
+pub fn inspectHevc(item: *const heic.Item, scratch: []u8) !void {
+    const prop = item.property("hvcC") orelse return error.MissingConfig;
+    const config = try heic.hevc.Config.parse(prop.payload);
+    var units = config.units();
+    while (try units.next()) |nal| {
+        switch (nal.kind) {
+            .vps => _ = try nal.vps(),
+            .sps => {
+                const s = try nal.sps();
+                std.debug.print("{d}x{d}, {d}-bit luma\n", .{ s.width, s.height, s.luma_depth });
+            },
+            .pps => _ = try nal.pps(),
+            else => {},
+        }
+    }
+
+    var samples = config.samples(item.extents);
+    while (try samples.next(scratch)) |nal| {
+        if (@intFromEnum(nal.kind) < 32) {
+            const prefix = try nal.slicePrefix();
+            std.debug.print("slice references PPS {d}\n", .{prefix.pps_id});
+        }
+    }
+}
+```
+
+The parser allocates no memory. Pass `&.{}` for contiguous data. If a NAL
+spans extents, retry `next` with a larger buffer on `error.ScratchTooSmall`.
+Fragmented units borrow that buffer until it is reused. Other units borrow
+the source. For Annex B input, use `heic.hevc.AnnexB{ .rest = bytes }` and
+call `next()` on the iterator.
+
+Parameter-set readers consume single-layer syntax through the RBSP trailing
+bits and return summaries. SPS dimensions include conformance cropping.
+Use `coded_width` and `coded_height` for the uncropped dimensions. The parser
+does not apply display transforms or resolve parameter-set IDs automatically.
+Multilayer, 3D and screen-content extensions are unsupported. Slice parsing
+ends after the PPS ID. SEI payloads remain opaque.
 
 ## Development
 
