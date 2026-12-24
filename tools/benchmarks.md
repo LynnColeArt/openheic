@@ -175,3 +175,32 @@ Automatic mode targeted eight threads on this machine. Work is distributed
 by tile. The first tile, final color conversion and display transforms are
 serial. The scratch pool is capped at 32 MiB and is released before packed
 output allocation.
+
+## Follow-up on full-search worker scheduling
+
+The baseline here is `b5626c0`. Each pair used the same 160×160 center
+crop of the pug photograph, RGB8 input, 4:2:0 at QP 26 and full search.
+The two versions ran in the same ReleaseFast executable, alternating
+which ran first. Every HEIC had to match the original single-threaded
+output byte for byte.
+
+A separate instrumented run with seven threads counted 3,150 worker
+submissions before and 1,950 after. The 400 small coding units each
+needed three fewer submissions. Calls to the mode header encoder fell
+from 92,206 to 3,481, including final output. The trial portion changed
+from 175 calls to six per color coding unit. Block computations on cache
+misses fell from 393,401 to 383,229 in this run. Scheduling and pruning
+can change the number of cache misses without changing output.
+
+Median wall times from seven pairs per setting on the shared host are
+shown below. Speedup is the ratio of the two medians.
+
+| Threads | Original ms | Optimized ms | Speedup |
+|---:|---:|---:|---:|
+| 1 | 543.75 | 522.30 | 1.04× |
+| 2 | 361.05 | 311.24 | 1.16× |
+| 4 | 228.23 | 185.39 | 1.23× |
+| 7 | 183.31 | 180.68 | 1.01× |
+
+At seven threads the difference was small relative to run-to-run
+variation. This crop showed no clear wall-time gain at that setting.

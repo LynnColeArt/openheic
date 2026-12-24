@@ -249,11 +249,24 @@ The default fast search stays serial.
   directions. Single-threaded builds always run serially. If the OS
   cannot start a worker, encoding continues with the threads available.
 
-The encoder divides luma directions into contiguous ranges. Each thread
-evaluates its own mode pairs and transform trees from the same starting
-state. The caller compares winners in mode order, resolves ties in favor
-of the first candidate and writes the stream in coding order. Changing the
-thread count preserves the encoded bytes.
+Each thread claims the next luma direction and evaluates all of its
+chroma choices together. For 8×8 coding units the encoder uses at most
+four threads for color and runs monochrome trials on the caller. Larger
+units can use the entire pool. A worker copies only the part of the
+reconstruction window reachable by the unit and its descendants.
+
+Trials share the CABAC state immediately after equivalent mode headers.
+Luma has three rate classes (first most probable mode, other probable
+modes and the remaining directions). Chroma has two (derived and
+explicit). For subsampled 8×8 units the four recurring chroma directions
+also share coefficients and distortion. Each candidate still codes its
+transform syntax against its own context state.
+
+On 64-bit targets workers share the lowest completed cost as a pruning
+bound. Equal-cost candidates remain eligible. The caller orders winners
+by cost, luma direction and chroma syntax index, then emits the selected
+tree in coding order. Thread count and scheduling preserve the encoded
+bytes.
 
 Workers are reused for the duration of one picture or tile. The caller
 owns all allocations, so the supplied allocator need not be thread-safe.

@@ -376,13 +376,15 @@ const Search = struct {
 
     // Each trial starts with the same references and entropy state. Chroma
     // follows the luma tree until it reaches the minimum transform size.
-    fn partition(s: *Search, r: Region, u: *Unit, state: *Trial, depth: usize, ceiling: u64) !void {
+    fn partition(s: *Search, r: Region, u: *Unit, state: *Trial, depth: usize, ceiling: u64, cached: ?*const ChromaLeaf) !void {
         const t = &s.scratch;
         const color = s.fmt == 3 or (s.fmt != 0 and r.size >= 8);
         const shared = color and r.size == 8 and s.fmt != 3;
         var leaf = state.*;
         leaf.sse += t.luma(&s.planes[0], r, u.*);
-        const chroma_sse = if (color) t.chroma(&s.planes, r, u.*) else 0;
+        const chroma_sse = if (cached) |leaf_uv|
+            leaf_uv.load(t, r, s.fmt)
+        else if (color) t.chroma(&s.planes, r, u.*) else 0;
         leaf.sse += chroma_sse;
         try t.emit(r, u.*, &leaf.a, &leaf.c, s.fmt, depth, @splat(true));
         if (r.size == 4) {
@@ -417,7 +419,7 @@ const Search = struct {
             const fixed = !color or shared or (f.present(0) and f.present(1));
             if (fixed and split.cost(s.lambda) >= limit) break;
             const child = r.child(i);
-            try s.partition(child, u, &split, depth + 1, if (fixed) limit else std.math.maxInt(u64));
+            try s.partition(child, u, &split, depth + 1, if (fixed) limit else std.math.maxInt(u64), null);
             if (color and !shared) f.include(t.flags[child.id]);
         }
         if (shared) {
@@ -431,40 +433,52 @@ const Search = struct {
             state.* = split;
         } else {
             u.splits = saved;
+            // Only a parent needs the winning samples for its next child.
+            // choose restores the overall winner after all root trials.
+            state.* = leaf;
+            if (depth == 0) return;
             if (shared) {
                 _ = t.luma(&s.planes[0], r, u.*);
             } else s.restore(r, u.*);
-            state.* = leaf;
         }
     }
 
-    fn evaluate(s: *Search, job: Job, first: usize, end: usize) std.mem.Allocator.Error!Result {
-        const r = job.region;
-        const start = job.start;
+    fn evaluate(s: *Search, job: *Job, r: Region, comptime parallel: bool) std.mem.Allocator.Error!?Result {
         const count: usize = if (s.fmt == 0) 1 else 5;
         var best: u64 = std.math.maxInt(u64);
-        var winner: Result = undefined;
-        // Derived chroma depends on the luma direction. Score each legal
-        // syntax pair from the same CABAC state with its own transform tree.
-        for (first..end) |m| {
+        var winner: ?Result = null;
+        // Claim a complete luma direction so all its chroma choices use
+        // the same private prediction cache. Claims increase per worker.
+        var m: usize = 0;
+        while (m < 35) : (m += 1) {
+            if (parallel) {
+                m = job.next.fetchAdd(1, .monotonic);
+                if (m >= 35) break;
+            }
+            const mode: u8 = @intCast(m);
+            const headers = &job.headers[job.class(mode)];
+            // A different worker may have evaluated a later mode first.
+            // Keep equal-cost alternatives eligible for serial tie-breaking.
+            if (parallel and wide_atomics) best = @min(best, job.ceiling.load(.monotonic) +| 1);
             for (0..count) |i| {
+                var candidate = headers[@intFromBool(i != 0)];
+                if (candidate.cost(s.lambda) >= best) continue;
                 var choice = Unit{
                     .left = job.left,
                     .above = job.above,
                     .bypass = s.planes[0].qp == null,
-                    .luma = @intCast(m),
+                    .luma = mode,
                     .index = @intCast(i),
                 };
-                if (s.fmt != 0) choice.chroma = intra.chromaPrediction(choice.luma, s.fmt, choice.index);
-                var candidate = start;
-                try choice.header(r, &candidate.a, &candidate.c, s.fmt);
-                if (candidate.cost(s.lambda) >= best) continue;
-                s.clear(r);
-                try s.partition(r, &choice, &candidate, 0, best);
+                if (s.fmt != 0) choice.chroma = intra.chromaPrediction(mode, s.fmt, choice.index);
+                const cached = job.chromaLeaf(s.fmt, r, choice.chroma);
+                if (cached != null) s.planes[0].clear(r) else s.clear(r);
+                try s.partition(r, &choice, &candidate, 0, best, cached);
                 const cost = candidate.cost(s.lambda);
                 if (cost < best) {
                     best = cost;
                     winner = .{ .unit = choice, .trial = candidate };
+                    if (parallel and wide_atomics) _ = job.ceiling.fetchMin(cost, .monotonic);
                 }
             }
         }
@@ -474,20 +488,17 @@ const Search = struct {
     fn choose(s: *Search, r: Region, state: *State) !Unit {
         const row = (r.y / 8) % 4;
         const col = (r.x / 8) % 4;
-        const job = Job{ .region = r, .start = state.trial, .left = state.left.modes[row], .above = state.top.modes[col] };
-        const count = s.workers.len + 1;
-        for (s.workers, 1..) |*worker, i| {
-            worker.submit(s, job, 35 * i / count, 35 * (i + 1) / count);
+        var job = try Job.init(s, r, state.trial, state.left.modes[row], state.top.modes[col]);
+        const workers = s.workers[0..@min(threadLimit(r.size, s.fmt) - 1, s.workers.len)];
+        for (workers) |*worker| worker.submit(s, &job, r);
+        const local = if (workers.len == 0) s.evaluate(&job, r, false) else s.evaluate(&job, r, true);
+        for (workers) |*worker| worker.wait();
+        var result = try local;
+        for (workers) |*worker| {
+            const candidate = (try worker.result) orelse continue;
+            if (result == null or candidate.before(result.?, s.lambda)) result = candidate;
         }
-        const local = s.evaluate(job, 0, 35 / count);
-        // Always drain outstanding work before propagating an error.
-        for (s.workers) |*worker| worker.wait();
-        var best = try local;
-        // Contiguous ranges and strict comparison preserve serial ties.
-        for (s.workers) |*worker| {
-            const result = try worker.result;
-            if (result.trial.cost(s.lambda) < best.trial.cost(s.lambda)) best = result;
-        }
+        const best = result.?;
         state.trial = best.trial;
         const u = best.unit;
         s.restore(r, u);
@@ -548,14 +559,100 @@ const Search = struct {
     }
 };
 
-const Job = struct {
-    region: Region,
-    start: Trial,
-    left: u8,
-    above: u8,
+// An 8x8 subsampled CU has one chroma leaf even when luma splits.
+// Its samples are never references for another chroma leaf in this CU.
+// Share the four recurring directions across workers, but always price
+// the coefficients against the candidate's own CABAC state.
+const ChromaLeaf = struct {
+    sse: u64,
+    flags: [2][2]bool,
+    coeff: [2][32]i16 = undefined,
+
+    fn prepare(s: *Search, r: Region, mode: u8) ChromaLeaf {
+        for (s.planes[1..]) |*w| w.clear(r);
+        const u = Unit{ .left = 0, .above = 0, .bypass = false, .chroma = mode };
+        const sse = s.scratch.chroma(&s.planes, r, u);
+        var leaf = ChromaLeaf{ .sse = sse, .flags = s.scratch.flags[r.id].uv };
+        leaf.copy(&s.scratch, r, true);
+        return leaf;
+    }
+
+    fn copy(leaf: anytype, t: *Tree, r: Region, comptime save: bool) void {
+        for (leaf.flags, 0..) |pair, k| for (pair, 0..) |coded, i| {
+            if (!coded) continue;
+            const off = 16 * i;
+            const block = t.coeff[k + 1][r.off + off ..][0..16];
+            const stored = leaf.coeff[k][off..][0..16];
+            if (save) @memcpy(stored, block) else @memcpy(block, stored);
+        };
+    }
+
+    fn load(leaf: *const ChromaLeaf, t: *Tree, r: Region, fmt: u32) u64 {
+        std.debug.assert(r.size == 8 and (fmt == 1 or fmt == 2));
+        t.flags[r.id].uv = leaf.flags;
+        leaf.copy(t, r, false);
+        return leaf.sse;
+    }
 };
 
-const Result = struct { unit: Unit, trial: Trial };
+const wide_atomics = @bitSizeOf(usize) >= 64;
+
+const Job = struct {
+    left: u8,
+    above: u8,
+    mpm: [3]u8,
+    headers: [3][2]Trial = undefined,
+    chroma: [4]ChromaLeaf = undefined,
+    next: std.atomic.Value(usize) = .init(0),
+    ceiling: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+
+    fn class(job: *const Job, mode: u8) usize {
+        if (mode == job.mpm[0]) return 0;
+        return if (mode == job.mpm[1] or mode == job.mpm[2]) 1 else 2;
+    }
+
+    const recurring = [_]u8{ 0, 1, 10, 26 };
+
+    fn chromaLeaf(job: *const Job, fmt: u32, r: Region, mode: u8) ?*const ChromaLeaf {
+        if (r.size != 8 or (fmt != 1 and fmt != 2)) return null;
+        inline for (recurring, 0..) |m, i| if (mode == m) return &job.chroma[i];
+        return null;
+    }
+
+    // Rate trials count bypass bins independently of their values. The
+    // first MPM, other MPMs and non-MPMs have distinct lengths. Chroma
+    // adds only two possibilities: derived or explicit.
+    fn init(s: *Search, r: Region, start: Trial, left: u8, above: u8) !Job {
+        var job = Job{ .left = left, .above = above, .mpm = intra.candidates(left, above) };
+        var other: u8 = 0;
+        while (job.class(other) != 2) other += 1;
+        for (&job.headers, [3]u8{ job.mpm[0], job.mpm[1], other }) |*pair, mode| {
+            for (pair, 0..) |*trial, i| {
+                if (i == 1 and s.fmt == 0) break;
+                const unit = Unit{ .left = left, .above = above, .luma = mode, .index = @intCast(i), .bypass = s.planes[0].qp == null };
+                trial.* = start;
+                try unit.header(r, &trial.a, &trial.c, s.fmt);
+            }
+        }
+        if (r.size == 8 and (s.fmt == 1 or s.fmt == 2)) {
+            for (&job.chroma, recurring) |*leaf, mode| leaf.* = ChromaLeaf.prepare(s, r, mode);
+        }
+        return job;
+    }
+};
+
+const Result = struct {
+    unit: Unit,
+    trial: Trial,
+
+    fn before(a: Result, b: Result, lambda: u64) bool {
+        const x = a.trial.cost(lambda);
+        const y = b.trial.cost(lambda);
+        if (x != y) return x < y;
+        if (a.unit.luma != b.unit.luma) return a.unit.luma < b.unit.luma;
+        return a.unit.index < b.unit.index;
+    }
+};
 
 // A picture owns its workers. Only the caller allocates, updates the
 // coding tree and emits syntax. Each worker writes private trial state.
@@ -564,10 +661,9 @@ const Worker = struct {
     io: std.Io,
     ready: std.Io.Event = .unset,
     done: std.Io.Event = .unset,
-    job: ?Job = null,
-    first: usize = undefined,
-    end: usize = undefined,
-    result: std.mem.Allocator.Error!Result = undefined,
+    job: ?*Job = null,
+    region: Region = undefined,
+    result: std.mem.Allocator.Error!?Result = undefined,
     search: Search,
     caches: []BlockCache = undefined,
     rows: [3][96 * 33]u16 = undefined,
@@ -577,29 +673,35 @@ const Worker = struct {
             w.ready.waitUncancelable(w.io);
             w.ready.reset();
             const job = w.job orelse return;
-            w.result = w.search.evaluate(job, w.first, w.end);
+            w.result = w.search.evaluate(job, w.region, true);
             w.done.set(w.io);
         }
     }
 
-    fn submit(w: *Worker, parent: *Search, job: Job, first: usize, end: usize) void {
+    fn submit(w: *Worker, parent: *Search, job: *Job, r: Region) void {
         // Rebase by whole CTUs so cache coordinates and Morton positions
         // remain stable. Include the left neighbor and upper-right extension.
-        const base = (job.region.x / 32 * 32) -| 32;
+        const base = (r.x / 32 * 32) -| 32;
         for (w.search.components(), parent.components()) |*dst, src| {
             const off = base / src.dx;
             // An edge tile can contain entire CTUs of replicated padding.
             // Keep source coordinates absolute for clipping and visible SSE.
             dst.source_x = off;
             dst.rec.width = @min(96 / src.dx, src.rec.width - off);
-            for (0..src.rec.height) |y| {
-                @memcpy(dst.rec.row(y), src.rec.row(y)[off..][0..dst.rec.width]);
+            // Every descendant reads at most twice the region extent
+            // plus the upper-left corner. Keep the original plane bounds.
+            const x = r.x / src.dx;
+            const y = 1 + (r.y % 32) / src.dy;
+            const left = x -| 1;
+            const right = @min(src.rec.width, x + 2 * r.size / src.dx);
+            const bottom = @min(src.rec.height, y + 2 * r.size / src.dy);
+            for (y - 1..bottom) |j| {
+                @memcpy(dst.rec.row(j)[left - off .. right - off], src.rec.row(j)[left..right]);
             }
         }
-        w.first = first;
-        w.end = end;
         w.job = job;
-        w.job.?.region.x -= base;
+        w.region = r;
+        w.region.x -= base;
         w.ready.set(w.io);
     }
 
@@ -633,13 +735,19 @@ const Worker = struct {
     }
 };
 
+// Small units offer little work between barriers, especially for
+// monochrome pictures with only one trial per direction.
+fn threadLimit(side: usize, fmt: u32) usize {
+    if (side < 16) return if (fmt == 0) 1 else 4;
+    return 35;
+}
+
 fn threadCount(requested: u8, layout: enc.Layout) usize {
     if (builtin.single_threaded) return 1;
-    if (requested != 0) return @min(35, requested);
-    // A small tile cannot amortize starting a pool. Seven threads divide
-    // the 35 luma modes evenly on machines with enough CPUs.
+    const limit = threadLimit(@min(layout.width, layout.height), layout.format);
+    if (requested != 0) return @min(limit, requested);
     if (layout.width * layout.height < 32 * 32) return 1;
-    return @min(7, std.Thread.getCpuCount() catch 1);
+    return @min(limit, 7, std.Thread.getCpuCount() catch 1);
 }
 
 pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8) !void {
@@ -964,4 +1072,44 @@ test "vector residuals replicate padding but count only visible reconstruction e
         };
         try std.testing.expectEqual(expected, sse);
     };
+}
+
+test "shared trial headers match every luma and chroma syntax pair" {
+    var fixture = TestBlock{};
+    const r = Region{ .x = 0, .y = 0, .size = 16 };
+    const start = Trial{ .a = .{ .range = 347, .shifts = 53 }, .c = Contexts.init(31), .sse = 213 };
+    for ([_]u32{ 0, 1, 2, 3 }) |fmt| {
+        var s = fixture.init(16, fmt);
+        for ([_]u8{ 0, 1, 2, 26, 34 }, [_]u8{ 0, 0, 2, 10, 34 }) |left, above| {
+            const job = try Job.init(&s, r, start, left, above);
+            for (0..35) |m| for (0..@as(usize, if (fmt == 0) 1 else 5)) |i| {
+                const mode: u8 = @intCast(m);
+                const u = Unit{ .left = left, .above = above, .luma = mode, .index = @intCast(i), .bypass = false };
+                var expected = start;
+                try u.header(r, &expected.a, &expected.c, fmt);
+                try std.testing.expectEqualDeep(expected, job.headers[job.class(mode)][@intFromBool(i != 0)]);
+            };
+        }
+    }
+}
+
+test "equal costs favor the earliest syntax pair even when a later mode finishes first" {
+    var fixture = TestBlock{};
+    var s = fixture.init(8, 1);
+    for (&fixture.src) |*samples| @memset(samples, 128);
+    const r = Region{ .x = 0, .y = 0, .size = 8 };
+    const start = Trial{ .a = .{ .range = 510 }, .c = Contexts.init(26) };
+    // Zero lambda makes every zero-distortion candidate a tie.
+    s.lambda = 0;
+    var job = try Job.init(&s, r, start, 1, 1);
+    job.next.store(34, .monotonic);
+    const late = (try s.evaluate(&job, r, true)).?;
+    try std.testing.expectEqual(34, late.unit.luma);
+    job.next.store(0, .monotonic);
+    const early = (try s.evaluate(&job, r, true)).?;
+    try std.testing.expectEqual(0, early.unit.luma);
+    try std.testing.expectEqual(0, early.unit.index);
+    try std.testing.expect(early.before(late, s.lambda));
+    try std.testing.expect(!late.before(early, s.lambda));
+    try std.testing.expect((try s.evaluate(&job, r, true)) == null);
 }

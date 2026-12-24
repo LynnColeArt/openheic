@@ -322,8 +322,9 @@ test "joint search is bit-exact across thread counts and CTU window shifts" {
 }
 
 fn workerAllocations(a: std.mem.Allocator) !void {
-    var data: [11 * 8]u16 = @splat(128);
-    const pic = h.Picture{ .y = plane(&data, 8, 8, 8), .cb = null, .cr = null };
+    // Use a complete 16x16 CU so monochrome search starts the pool.
+    var data: [19 * 16]u16 = @splat(128);
+    const pic = h.Picture{ .y = plane(&data, 16, 16, 8), .cb = null, .cr = null };
     const bytes = try h.encodeLossless(a, pic, .{ .search = .full, .threads = 3 });
     defer a.free(bytes);
 }
