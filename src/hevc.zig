@@ -143,10 +143,12 @@ pub const Samples = struct {
         return it.rest.len != 0;
     }
 
-    /// Only fragmented NAL units use scratch. Retry with a larger buffer on ScratchTooSmall.
-    pub fn next(self: *Samples, scratch: []u8) !?Nal {
-        var it = self.*;
-        if (!it.available()) return null;
+    pub fn peekLength(self: Samples) !usize {
+        var it = self;
+        return it.readLength();
+    }
+
+    fn readLength(it: *Samples) !usize {
         if (it.length_size != 1 and it.length_size != 2 and it.length_size != 4) return error.InvalidLengthSize;
         var len: usize = 0;
         for (0..it.length_size) |_| {
@@ -154,6 +156,14 @@ pub const Samples = struct {
             len = (len << 8) | it.rest[0];
             it.rest = it.rest[1..];
         }
+        return len;
+    }
+
+    /// Only fragmented NAL units use scratch. Retry with a larger buffer on ScratchTooSmall.
+    pub fn next(self: *Samples, scratch: []u8) !?Nal {
+        var it = self.*;
+        if (!it.available()) return null;
+        const len = try it.readLength();
         if (!it.available()) return error.Truncated;
         var bytes: []const u8 = undefined;
         if (len <= it.rest.len) {

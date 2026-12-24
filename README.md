@@ -1,19 +1,77 @@
 # openheic
 
-A native Zig library for HEIC still images. The HEIF container parser indexes
-items and locates compressed image data without copying it.
-The HEVC module decodes single-slice intra pictures to planar samples,
-including deblocking and sample-adaptive offset (SAO) filtering.
+A native Zig library for HEIC still images. Decode a primary image to packed
+RGB or RGBA, read native planes, or inspect the HEIF container without
+decoding pixels. Use Zig 0.16.0 and import the `openheic` module. The library
+needs no libc or external dependencies.
 
-## Inspect a file
-
-Use Zig 0.16.0 and import the `openheic` module. The library needs no libc or
-external dependencies.
+## Decode an image
 
 ```zig
 const std = @import("std");
 const heic = @import("openheic");
 
+pub fn preview(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var image = try heic.decode(allocator, bytes, .{ .format = .rgba8 });
+    defer image.deinit();
+
+    std.debug.print("{d}×{d}, first pixel {any}\n", .{
+        image.width, image.height, image.row(0)[0..4],
+    });
+}
+```
+
+`Image` owns its tightly packed pixels and optional ICC profile. The input
+can be released immediately after decoding. For an already parsed file,
+use `heic.decodeItem(allocator, &file, id, options)`.
+
+- `format` defaults to `.rgb8`. Other formats are `.rgba8`, `.rgb16le` and
+  `.rgba16le`. RGBA uses the linked alpha image at matching display size,
+  or opaque alpha if absent. Stride is in bytes.
+- `upsampling` defaults to `.bilinear` using the HEVC chroma location.
+  Interpolation crosses tile boundaries after grid assembly and clipping.
+  Choose `.nearest` for sample replication.
+- `apply_transforms` defaults to true. Integer-aligned clean apertures,
+  rotations and mirrors are applied in property order.
+- `max_pixels` defaults to 256,000,000 per coded picture and assembled grid.
+  Use a bounded allocator for a total memory budget.
+
+The decoder supports standalone `hvc1` items and one level of uniform
+`hvc1` tiles without tile-level display transforms. Each coded picture must
+meet the single-slice intra restrictions below. Color conversion uses
+`nclx` with HEVC VUI fallback, including full and limited range, BT.601
+(the unspecified matrix fallback), BT.709 and BT.2020 non-constant luminance.
+RGB retains the source transfer curve and primaries. Use `source_color` and
+`icc_profile` for downstream color management or HDR tone mapping.
+
+## Extract a depth map
+
+```zig
+pub fn inspectDepth(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var file = try heic.parse(allocator, bytes);
+    defer file.deinit();
+
+    const item = try heic.depthItem(&file, file.primary_id) orelse return;
+    var map = try heic.decodePlanes(allocator, &file, item.id, 256_000_000);
+    defer map.deinit();
+
+    const y = map.planes.y;
+    std.debug.print("{d}×{d}, {d}-bit, first sample {d}\n", .{
+        y.width, y.height, y.depth, y.row(0)[0],
+    });
+}
+```
+
+`depthItem` looks for a depth auxiliary linked to the requested image by
+`auxl`. It returns null if absent. `decodePlanes` returns owned native
+samples in u16 rows before HEIF display transforms or RGB conversion.
+A depth map can have a different resolution from the primary image.
+Values may represent disparity or relative depth. The library does not
+interpret camera calibration or convert samples to meters.
+
+## Inspect a file
+
+```zig
 pub fn inspect(allocator: std.mem.Allocator, bytes: []const u8) !void {
     var file = try heic.parse(allocator, bytes);
     defer file.deinit();
@@ -199,8 +257,8 @@ in a `u16`. Monochrome pictures have null Cb and Cr planes.
 The reconstruction path supports 8–12 bits, planar, DC and angular prediction,
 inverse scaling, integer cosine and sine transforms, transform skip,
 transquant bypass and clipped residual addition. The traversal restrictions
-above also apply. HEIF grid assembly, orientation and RGB conversion remain
-outside this API.
+above also apply. Use the high-level `heic.decode` for HEIF grid assembly,
+orientation and RGB conversion.
 
 `decode` applies the filters enabled by the bitstream to the full coded
 picture before cropping. Deblocking processes vertical edges first, followed
@@ -215,7 +273,11 @@ This path needs no scratch allocator.
 ## Development
 
 Run `zig build test` and `zig build test -Doptimize=ReleaseSafe`.
-Tests run offline. The small x265 streams in `src/hevc/fixtures` cover a
+Tests run offline. The lossless x265 fixture `src/fixtures/grid.heic` combines
+four 16×16 tiles, a split extent, a 29×27 output, rotation, a cropped alpha
+image and a monochrome depth ramp.
+
+The small x265 streams in `src/hevc/fixtures` cover a
 lossless 16×16 input with known residuals (`exact`), a 32×32 test pattern
 with mixed partitions (`rich`), two wavefront rows (`rows`), monochrome
 (`gray`), 4:2:2 (`yuv422p`), 10-bit 4:4:4 with scaling lists (`hd`) and

@@ -13,6 +13,18 @@ pub const Dimensions = heif.Dimensions;
 pub const Property = heif.Property;
 pub const Reference = heif.Reference;
 
+const image = @import("image.zig");
+pub const Image = image.Image;
+pub const DecodeOptions = image.Options;
+pub const PixelFormat = @import("color.zig").Format;
+pub const Color = @import("color.zig").Color;
+pub const Upsampling = @import("color.zig").Upsampling;
+pub const decode = image.decode;
+pub const decodeItem = image.decodeItem;
+pub const depthItem = image.depthItem;
+pub const decodePlanes = image.decodePlanes;
+pub const PlanarImage = image.PlanarImage;
+
 const testing = std.testing;
 const sample = "\x00\x00\x00\x18ftypmif1\x00\x00\x00\x01heicmiaf";
 
@@ -47,8 +59,6 @@ test "reject malformed sizes and brand lists" {
 
 test {
     _ = @import("container_test.zig");
-}
-
-test {
     _ = @import("hevc_test.zig");
+    _ = @import("image_test.zig");
 }

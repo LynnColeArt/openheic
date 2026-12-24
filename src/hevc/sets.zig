@@ -102,6 +102,7 @@ pub fn vps(input: Bits) !Vps {
 }
 
 pub const Vui = struct {
+    chroma_location: u32 = 0,
     full_range: bool = false,
     primaries: u32 = 2,
     transfer: u32 = 2,
@@ -123,7 +124,7 @@ fn vui(b: *Bits, layers: u32) !Vui {
         }
     }
     if (try b.flag()) {
-        _ = try b.ue(5);
+        v.chroma_location = try b.ue(5);
         _ = try b.ue(5);
     }
     try b.skip(3);
