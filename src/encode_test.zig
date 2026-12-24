@@ -13,8 +13,8 @@ fn compare(src: h.Plane, dst: h.Plane) !void {
     for (0..src.height) |i| try t.expectEqualSlices(u16, src.row(i), dst.row(i));
 }
 
-fn roundTrip(pic: h.Picture, fmt: u32, full: bool) !void {
-    const bytes = try h.encodeLossless(t.allocator, pic, .{ .full_range = full });
+fn roundTrip(pic: h.Picture, fmt: u32, full: bool, search: h.Search) !void {
+    const bytes = try h.encodeLossless(t.allocator, pic, .{ .full_range = full, .search = search });
     defer t.allocator.free(bytes);
     var stream = h.AnnexB{ .rest = bytes };
     const v = try (try stream.next()).?.vps();
@@ -66,7 +66,7 @@ test "lossless IDR round trips padded planes in all supported formats and depths
             };
         }
         const before = data;
-        try roundTrip(pic, @intCast(fmt), fmt != 1);
+        for ([_]h.Search{ .fast, .full }) |search| try roundTrip(pic, @intCast(fmt), fmt != 1, search);
         try t.expectEqualDeep(before, data);
     };
 }
@@ -74,9 +74,9 @@ test "lossless IDR round trips padded planes in all supported formats and depths
 test "lossless edges, zero residuals and deterministic output" {
     var data = [_]u16{128} ** (67 * 64);
     var pic = h.Picture{ .y = plane(&data, 1, 1, 8), .cb = null, .cr = null };
-    try roundTrip(pic, 0, true);
+    try roundTrip(pic, 0, true, .fast);
     pic.y = plane(&data, 64, 64, 8);
-    try roundTrip(pic, 0, true);
+    try roundTrip(pic, 0, true, .fast);
     const first = try h.encodeLossless(t.allocator, pic, .{});
     defer t.allocator.free(first);
     const second = try h.encodeLossless(t.allocator, pic, .{});
@@ -122,7 +122,7 @@ test "re-encode independently generated depth ramps at every supported precision
         const item = (try root.depthItem(&file, file.primary_id)).?;
         var map = try root.decodePlanes(t.allocator, &file, item.id, 4096);
         defer map.deinit();
-        try roundTrip(map.planes, 0, true);
+        try roundTrip(map.planes, 0, true, .fast);
     }
 }
 
@@ -228,9 +228,9 @@ test "full search mixes CU sizes and directional modes without losing samples" {
     var split = false;
     var angular = false;
     while (try walk.next(&ctu)) {
-        whole = whole or ctu.unit_count == 1;
-        split = split or ctu.unit_count == 4;
         for (ctu.units[0..ctu.unit_count]) |cu| {
+            whole = whole or cu.size > 8;
+            split = split or cu.size == 8;
             const m = cu.luma[0];
             angular = angular or (m >= 2 and m != 10 and m != 26);
         }
@@ -262,4 +262,34 @@ test "full search is deterministic and improves rate-distortion on diagonal text
     const two = try h.encodeIntra(t.allocator, pic, opts);
     defer t.allocator.free(two);
     try t.expectEqualSlices(u8, one, two);
+}
+
+test "full search signals nonzero coefficients at every transform size and mixed depths within a CU" {
+    var data: [99 * 64]u16 = undefined;
+    const y = plane(&data, 96, 64, 8);
+    for (0..64) |j| for (y.row(j), 0..) |*v, i| {
+        v.* = @intCast(if (i < 32) 64 + i + j else if (i < 64) (i * 17 + j * 11) % 256 else (i * j + j * j) % 256);
+    };
+    const pic = h.Picture{ .y = y, .cb = null, .cr = null };
+    const bytes = try h.encodeIntra(t.allocator, pic, .{ .search = .full, .compression = .{ .qp = 26 } });
+    defer t.allocator.free(bytes);
+    var stream = h.AnnexB{ .rest = bytes };
+    _ = try stream.next();
+    const s = try (try stream.next()).?.sps();
+    const p = try (try stream.next()).?.pps();
+    const sl = try (try stream.next()).?.intraSlice(&s, &p);
+    var walk = try h.intra.Traversal.init(&s, &p, &sl);
+    var ctu: h.intra.Ctu = undefined;
+    var sizes: u32 = 0;
+    var mixed = false;
+    while (try walk.next(&ctu)) {
+        var units: [16]u32 = @splat(0);
+        for (ctu.blocks[0..ctu.block_count]) |b| {
+            sizes |= b.size;
+            units[b.unit_index] |= b.size;
+            mixed = mixed or @popCount(units[b.unit_index]) > 1;
+        }
+    }
+    try t.expectEqual(4 | 8 | 16 | 32, sizes);
+    try t.expect(mixed);
 }

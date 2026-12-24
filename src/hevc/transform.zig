@@ -49,24 +49,32 @@ const dst = [4][4]i16{
 
 // Transform each row into a column. The second pass restores raster
 // order. Use the decoder's integer basis, transposed relative to pass().
-fn forwardPass(src: *const [16]i16, out: *[16]i16, sine: bool, shift: u5) void {
+fn forwardPass(comptime n: usize, src: []const i16, out: []i16, sine: bool, shift: u5) void {
     const round = @as(i32, 1) << (shift - 1);
-    for (0..4) |y| for (0..4) |k| {
-        const row = if (sine) dst[k] else basis[8 * k][0..4].*;
+    for (0..n) |y| for (0..n) |k| {
+        const row = if (n == 4 and sine) dst[k] else basis[(32 / n) * k][0..n].*;
         var sum = round;
-        inline for (0..4) |x| sum += @as(i32, src[4 * y + x]) * row[x];
-        out[4 * k + y] = std.math.lossyCast(i16, sum >> shift);
+        inline for (0..n) |x| sum += @as(i32, src[n * y + x]) * row[x];
+        out[n * k + y] = std.math.lossyCast(i16, sum >> shift);
     };
 }
 
-/// Forward 4x4 transform and nearest-level quantization for flat scaling
-/// lists. qp includes the component bit-depth adjustment.
 pub fn quantize4(coeff: *[16]i16, qp: u32, depth: u32, luma: bool) void {
-    const shift: u5 = @intCast(depth - 7);
-    var tmp: [16]i16 = undefined;
-    forwardPass(coeff, &tmp, luma, shift);
-    forwardPass(&tmp, coeff, luma, 8);
-    // Invert scale() with n=4 and weight=16. Round the magnitude
+    quantize(coeff, 4, qp, depth, luma);
+}
+
+/// Flat scaling lists, with the component bit-depth adjustment included in qp.
+pub fn quantize(coeff: []i16, n: usize, qp: u32, depth: u32, luma: bool) void {
+    const shift: u5 = @intCast(depth + @ctz(n) - 9);
+    switch (n) {
+        inline 4, 8, 16, 32 => |size| {
+            var tmp: [size * size]i16 = undefined;
+            forwardPass(size, coeff, &tmp, luma, shift);
+            forwardPass(size, &tmp, coeff, luma, 6 + @ctz(size));
+        },
+        else => unreachable,
+    }
+    // Invert scale() with weight=16. Round the magnitude
     // symmetrically so opposite residuals have equal coding cost.
     const step = stepSize(qp);
     for (coeff) |*v| {
@@ -124,17 +132,21 @@ test "inverse scaling uses separate DC weights, clipping and skip rounding" {
     try std.testing.expectEqualSlices(i16, &.{ 5, -5 }, small[0..2]);
 }
 
-test "4x4 chroma DC scales by six QP steps and reconstructs a constant" {
+test "DCT DC scales with block width and halves every six QP steps" {
     for ([_]u32{ 8, 10, 12 }) |depth| {
         const value = @as(i16, 10) << @intCast(depth - 8);
         const bias = 6 * (depth - 8);
         for ([_]u32{ 0, 6, 12 }, [_]i16{ 64, 32, 16 }) |qp, expected| {
-            var coeff: [16]i16 = @splat(value);
-            quantize4(&coeff, qp + bias, depth, false);
-            try std.testing.expectEqual(expected, coeff[0]);
-            try std.testing.expectEqualSlices(i16, &(@as([15]i16, @splat(0))), coeff[1..]);
-            inverse(&coeff, 4, qp + bias, depth, false, false, null);
-            for (coeff) |v| try std.testing.expectEqual(value, v);
+            var storage: [1024]i16 = undefined;
+            for ([_]usize{ 4, 8, 16, 32 }) |n| {
+                const coeff = storage[0 .. n * n];
+                @memset(coeff, value);
+                quantize(coeff, n, qp + bias, depth, false);
+                try std.testing.expectEqual(expected * @as(i16, @intCast(n / 4)), coeff[0]);
+                try std.testing.expect(std.mem.allEqual(i16, coeff[1..], 0));
+                inverse(coeff, n, qp + bias, depth, false, false, null);
+                for (coeff) |v| try std.testing.expectEqual(value, v);
+            }
         }
     }
 }

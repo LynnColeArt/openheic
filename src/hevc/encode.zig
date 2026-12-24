@@ -1,4 +1,4 @@
-//! Single-IDR HEVC with 16x16 CTUs and 4x4 transform blocks.
+//! Single-IDR HEVC with fixed or adaptive coding and transform trees.
 //! Lossless uses transquant bypass. Lossy prediction uses decoded neighbors.
 const transform = @import("transform.zig");
 const std = @import("std");
@@ -22,7 +22,7 @@ pub const Compression = union(enum) {
 pub const Search = enum {
     /// Fixed 8x8 units with DC and axial prediction.
     fast,
-    /// Rate-distortion search of all intra directions and both CU sizes.
+    /// Rate-distortion search of all intra directions and adaptive CU/TU sizes.
     full,
 };
 
@@ -160,11 +160,12 @@ fn headers(s: *Stream, depth: u32, width: u32, height: u32, l: Layout, opts: Opt
     try s.ue(0);
     try ordering(s);
     try s.ue(0); // min CB 8
-    try s.ue(1); // CTU 16
+    const adaptive = opts.search == .full;
+    try s.ue(if (adaptive) 2 else 1); // CTU 32 or 16
     try s.ue(0); // min TB 4
-    try s.ue(1); // max TB 8
+    try s.ue(if (adaptive) 3 else 1); // max TB 32 or 8
     try s.ue(1);
-    try s.ue(if (opts.search == .full) 2 else 1); // allow 16 -> 8 -> 4
+    try s.ue(if (adaptive) 3 else 1); // intra transform depth
     try s.bits(0, 4); // no scaling lists, AMP, SAO or PCM
     try s.ue(0);
     try s.bits(0, 3); // long-term references, temporal MVP, smoothing
@@ -235,7 +236,7 @@ fn reference(p: Plane, history: ?History, x: usize, y: usize) i32 {
     return if (history) |h| h.at(x, y).* else sample(p, x, y);
 }
 
-pub const Block = struct {
+const Block = struct {
     diff: [16]i16,
     cost: u32,
 
@@ -291,74 +292,8 @@ pub const Block = struct {
     }
 };
 
-fn remainder(a: anytype, v: u32, rice: u5) !void {
-    const q = v >> rice;
-    if (q < 3) {
-        for (0..q) |_| try a.bypass(true);
-        try a.bypass(false);
-        return a.bypassBits(v, rice);
-    }
-    const tail = v - (@as(u32, 2) << rice);
-    const k: u5 = @intCast(31 - @clz(tail));
-    for (0..3 + k - rice) |_| try a.bypass(true);
-    try a.bypass(false);
-    try a.bypassBits(tail, k);
-}
-
-fn prefix(a: anytype, ctx: *[18]cabac.Context, chroma: bool, pos: usize) !void {
-    const base: usize = if (chroma) 15 else 0;
-    for (0..3) |i| {
-        try a.decision(&ctx[base + i], pos > i);
-        if (pos == i) break;
-    }
-}
-
 fn coefficients(a: anytype, c: *cabac.IntraContexts, b: *const Block, mode: u8, chroma: bool) !void {
-    if (b.cost == 0) return;
-    const order = residual.scanOrder(mode);
-    const scan = residual.orderTable(2, order);
-    var levels: [16]i16 = undefined;
-    var n: usize = 0;
-    var j: usize = 16;
-    while (j != 0) {
-        j -= 1;
-        const p = scan[j];
-        const v = b.diff[4 * p.y + p.x];
-        if (n == 0) {
-            if (v == 0) continue;
-            try prefix(a, &c.last_x, chroma, if (order == .vertical) p.y else p.x);
-            try prefix(a, &c.last_y, chroma, if (order == .vertical) p.x else p.y);
-        } else {
-            const idx = residual.significance(2, chroma, order, 0, 0, p);
-            try a.decision(&c.significant[idx], v != 0);
-            if (v == 0) continue;
-        }
-        levels[n] = v;
-        n += 1;
-    }
-    const set: usize = if (chroma) 4 else 0;
-    var state: usize = 1;
-    var first: ?usize = null;
-    for (levels[0..@min(n, 8)], 0..) |v, i| {
-        const large = @abs(v) > 1;
-        try a.decision(&c.greater_one[4 * set + state], large);
-        if (large) {
-            if (first == null) first = i;
-            state = 0;
-        } else if (state != 0 and state < 3) state += 1;
-    }
-    if (first) |i| try a.decision(&c.greater_two[set], @abs(levels[i]) > 2);
-    var signs: u32 = 0;
-    for (levels[0..n]) |v| signs = (signs << 1) | @intFromBool(v < 0);
-    try a.bypassBits(signs, @intCast(n));
-    var rice: u5 = 0;
-    for (levels[0..n], 0..) |v, i| {
-        const magnitude = @abs(v);
-        const base: u32 = if (i >= 8) 1 else if (first == i) 3 else 2;
-        if (magnitude < base) continue;
-        try remainder(a, magnitude - base, rice);
-        if (rice < 4 and magnitude > (@as(u32, 3) << rice)) rice += 1;
-    }
+    if (b.cost != 0) try residual.encode(a, c, 2, chroma, mode, &b.diff);
 }
 
 pub fn modeBits(a: anytype, c: *cabac.IntraContexts, mode: u8, left: u8, above: u8) !void {
@@ -375,31 +310,29 @@ pub fn modeBits(a: anytype, c: *cabac.IntraContexts, mode: u8, left: u8, above: 
     }
 }
 
-// One 8x8 luma region and its chroma transforms. Both search paths
-// signal the same child flags, including paired 4:2:2 chroma blocks.
-pub const Group = struct {
+// Fast search always splits the 8x8 root into four luma transforms.
+const Group = struct {
     blocks: [3][4]Block = undefined,
     present: [3]bool = @splat(false),
 
-    pub fn emit(g: *const Group, a: anytype, c: *cabac.IntraContexts, fmt: u32, depth: usize, parent: [2]bool, luma: u8, chroma: u8) !void {
+    fn emit(g: *const Group, a: *Arithmetic, c: *cabac.IntraContexts, fmt: u32, mode: u8) !void {
         try a.decision(&c.split_transform[2], true);
-        if (fmt != 0) for (parent, 1..) |enabled, k| {
-            if (!enabled) continue;
+        if (fmt != 0) for (1..3) |k| {
             if (fmt == 2) {
-                for (g.blocks[k][0..2]) |*b| try a.decision(&c.cbf_chroma[depth], b.cost != 0);
-            } else try a.decision(&c.cbf_chroma[depth], g.present[k]);
+                for (g.blocks[k][0..2]) |*b| try a.decision(&c.cbf_chroma[0], b.cost != 0);
+            } else try a.decision(&c.cbf_chroma[0], g.present[k]);
         };
         for (&g.blocks[0], 0..) |*b, i| {
             if (fmt == 3) for (1..3) |k| {
-                if (g.present[k]) try a.decision(&c.cbf_chroma[depth + 1], g.blocks[k][i].cost != 0);
+                if (g.present[k]) try a.decision(&c.cbf_chroma[1], g.blocks[k][i].cost != 0);
             };
             try a.decision(&c.cbf_luma[0], b.cost != 0);
-            try coefficients(a, c, b, luma, false);
+            try coefficients(a, c, b, mode, false);
             if (fmt == 3) {
-                for (1..3) |k| try coefficients(a, c, &g.blocks[k][i], chroma, true);
+                for (1..3) |k| try coefficients(a, c, &g.blocks[k][i], mode, true);
             } else if (i == 3 and fmt != 0) {
                 const n: usize = if (fmt == 2) 2 else 1;
-                for (1..3) |k| for (g.blocks[k][0..n]) |*ch| try coefficients(a, c, ch, chroma, true);
+                for (1..3) |k| for (g.blocks[k][0..n]) |*ch| try coefficients(a, c, ch, mode, true);
             }
         }
     }
@@ -462,7 +395,7 @@ const Encoder = struct {
                 }
             }
         }
-        try group.emit(a, c, fmt, 0, .{ true, true }, mode, mode);
+        try group.emit(a, c, fmt, mode);
     }
 
     fn picture(e: *Encoder) !void {

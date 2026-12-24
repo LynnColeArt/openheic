@@ -55,11 +55,15 @@ test "inverse scan covers each group and coefficient exactly once" {
     }
 }
 
-fn prefix(d: *Decoder, ctx: *[18]cabac.Context, log: u32, chroma: bool) !u32 {
+fn prefixIndex(log: u32, chroma: bool, i: u32) usize {
     const base = if (chroma) 15 else 3 * (log - 2) + ((log - 1) >> 2);
     const shift: u5 = @intCast(if (chroma) log - 2 else (log + 1) >> 2);
+    return base + (i >> shift);
+}
+
+fn prefix(d: *Decoder, ctx: *[18]cabac.Context, log: u32, chroma: bool) !u32 {
     var i: u32 = 0;
-    while (i < 2 * log - 1 and try d.decision(&ctx[base + (i >> shift)])) i += 1;
+    while (i < 2 * log - 1 and try d.decision(&ctx[prefixIndex(log, chroma, i)])) i += 1;
     return i;
 }
 
@@ -179,5 +183,116 @@ pub fn decode(d: *Decoder, c: *Contexts, log: u32, chroma: bool, mode: u8, hide:
         const base: usize = if (chroma) 4 else if (i != 0) 2 else 0;
         const set = base + @as(usize, @intFromBool(previous_large));
         previous_large = try levels(d, c, positions[0..count], local, 4 * (g.y * stride + g.x), stride, set, hide, out);
+    }
+}
+
+fn writeRemainder(a: anytype, v: u32, rice: u5) !void {
+    const q = v >> rice;
+    if (q < 3) {
+        for (0..q) |_| try a.bypass(true);
+        try a.bypass(false);
+        return a.bypassBits(v, rice);
+    }
+    const tail = v - (@as(u32, 2) << rice);
+    const k: u5 = @intCast(31 - @clz(tail));
+    for (0..3 + k - rice) |_| try a.bypass(true);
+    try a.bypass(false);
+    try a.bypassBits(tail, k);
+}
+
+fn writeLevels(a: anytype, c: *Contexts, values: []const i16, set: usize) !bool {
+    const n = values.len;
+    var state: usize = 1;
+    var first: ?usize = null;
+    for (values[0..@min(n, 8)], 0..) |v, i| {
+        const large = @abs(v) > 1;
+        try a.decision(&c.greater_one[4 * set + state], large);
+        if (large) {
+            if (first == null) first = i;
+            state = 0;
+        } else if (state != 0 and state < 3) state += 1;
+    }
+    if (first) |i| try a.decision(&c.greater_two[set], @abs(values[i]) > 2);
+    var signs: u32 = 0;
+    for (values[0..n]) |v| signs = (signs << 1) | @intFromBool(v < 0);
+    try a.bypassBits(signs, @intCast(n));
+    var rice: u5 = 0;
+    for (values[0..n], 0..) |v, i| {
+        const magnitude = @abs(v);
+        const base: u32 = if (i >= 8) 1 else if (first == i) 3 else 2;
+        if (magnitude < base) continue;
+        try writeRemainder(a, magnitude - base, rice);
+        if (rice < 4 and magnitude > (@as(u32, 3) << rice)) rice += 1;
+    }
+    return state == 0;
+}
+
+fn writePrefix(a: anytype, ctx: *[18]cabac.Context, log: u32, chroma: bool, pos: u32) !u5 {
+    const bits: u5 = if (pos < 4) 0 else @intCast(30 - @clz(pos));
+    const p = 2 * @as(u32, bits) + (pos >> bits);
+    for (0..2 * log - 1) |i| {
+        try a.decision(&ctx[prefixIndex(log, chroma, @intCast(i))], i < p);
+        if (i == p) break;
+    }
+    return bits;
+}
+
+/// Encode a nonempty coefficient block. Only the last group and the
+/// origin group have implicit group flags, even when the latter is empty.
+pub fn encode(a: anytype, c: *Contexts, log: u32, chroma: bool, mode: u8, coeff: []const i16) !void {
+    const order = scanOrder(mode);
+    const groups = orderTable(log - 2, order);
+    const local = orderTable(2, order);
+    const stride = @as(usize, 1) << @intCast(log);
+    var marked = [_][9]bool{@splat(false)} ** 9;
+    var previous_large = false;
+    var found = false;
+    var i = groups.len;
+    while (i != 0) {
+        i -= 1;
+        const g = groups[i];
+        const origin = 4 * (g.y * stride + g.x);
+        var end: usize = 16;
+        while (end != 0) : (end -= 1) {
+            const p = local[end - 1];
+            if (coeff[origin + p.y * stride + p.x] != 0) break;
+        }
+        const adjacent = @as(usize, @intFromBool(marked[g.y][g.x + 1])) + 2 * @as(usize, @intFromBool(marked[g.y + 1][g.x]));
+        const last = !found;
+        if (last) {
+            if (end == 0) continue;
+            found = true;
+            const p = local[end - 1];
+            const x: u32 = @intCast(4 * g.x + p.x);
+            const y: u32 = @intCast(4 * g.y + p.y);
+            const u = if (order == .vertical) y else x;
+            const v = if (order == .vertical) x else y;
+            const bx = try writePrefix(a, &c.last_x, log, chroma, u);
+            const by = try writePrefix(a, &c.last_y, log, chroma, v);
+            try a.bypassBits(u, bx);
+            try a.bypassBits(v, by);
+        } else if (i != 0) {
+            const index = @as(usize, if (chroma) 2 else 0) + @as(usize, @intFromBool(adjacent != 0));
+            try a.decision(&c.significant_group[index], end != 0);
+            if (end == 0) continue;
+        }
+        marked[g.y][g.x] = true;
+        var values: [16]i16 = undefined;
+        var count: usize = 0;
+        var j = if (last) end else 16;
+        while (j != 0) {
+            j -= 1;
+            const p = local[j];
+            const v = coeff[origin + p.y * stride + p.x];
+            const inferred = (last and j + 1 == end) or (i != 0 and j == 0 and count == 0);
+            if (!inferred) try a.decision(&c.significant[significance(log, chroma, order, adjacent, i, p)], v != 0);
+            if (v != 0) {
+                values[count] = v;
+                count += 1;
+            }
+        }
+        if (count == 0) continue;
+        const base: usize = if (chroma) 4 else if (i != 0) 2 else 0;
+        previous_large = try writeLevels(a, c, values[0..count], base + @as(usize, @intFromBool(previous_large)));
     }
 }

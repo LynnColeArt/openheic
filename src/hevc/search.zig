@@ -1,6 +1,7 @@
-//! Exhaustive intra directions and a one-level coding-tree decision.
+//! Exhaustive intra directions and adaptive coding and transform trees.
 //! Trial coding copies CABAC models and interval width, never output bytes.
 const std = @import("std");
+const residual = @import("residual.zig");
 const enc = @import("encode.zig");
 const write = @import("write.zig");
 const intra = @import("intra.zig");
@@ -33,8 +34,16 @@ const Region = struct {
     y: usize,
     size: usize,
 
+    id: usize = 0,
+    off: usize = 0,
+
+    fn log(r: Region) u32 {
+        return @ctz(r.size);
+    }
+
     fn child(r: Region, i: usize) Region {
-        return .{ .x = r.x + 8 * (i % 2), .y = r.y + 8 * (i / 2), .size = 8 };
+        const h = r.size / 2;
+        return .{ .x = r.x + h * (i % 2), .y = r.y + h * (i / 2), .size = h, .id = 4 * r.id + 1 + i, .off = r.off + i * h * h };
     }
 };
 
@@ -56,99 +65,189 @@ const Window = struct {
 
     fn clear(w: *Window, r: Region) void {
         const x = r.x / w.dx;
-        const y = 1 + (r.y % 16) / w.dy;
-        for (0..r.size / w.dy) |i| @memset(w.rec.row(y + i)[x..][0 .. r.size / w.dx], predict.unavailable);
+        const y = 1 + (r.y % 32) / w.dy;
+        const end = @min(w.rec.width, x + r.size / w.dx);
+        for (0..r.size / w.dy) |i| @memset(w.rec.row(y + i)[x..end], predict.unavailable);
     }
 
-    fn block(w: *Window, x: usize, y: usize, mode: u8, luma: bool, b: *enc.Block) u64 {
+    fn block(w: *Window, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
         const p = w.rec;
-        const v = 1 + y % (16 / w.dy);
-        predict.reconstruct(p, .{ .left = 0, .top = 0, .right = p.width, .bottom = p.height }, x, v, 4, mode, luma, false, false, null);
-        for (0..4) |j| {
+        const v = 1 + y % (32 / w.dy);
+        predict.reconstruct(p, .{ .left = 0, .top = 0, .right = p.width, .bottom = p.height }, x, v, n, mode, luma, w.dx == 1, false, null);
+        for (0..n) |j| {
             const src = w.src.row(@min(y + j, w.src.height - 1));
-            const pred = p.row(v + j)[x..][0..4];
+            const pred = p.row(v + j)[x..][0..n];
             for (pred, 0..) |sample, i| {
                 const target = src[@min(x + i, w.src.width - 1)];
-                b.diff[4 * j + i] = @as(i16, @intCast(target)) - @as(i16, @intCast(sample));
+                coeff[n * j + i] = @as(i16, @intCast(target)) - @as(i16, @intCast(sample));
             }
         }
-        const original = b.diff;
-        if (w.qp) |q| transform.quantize4(&b.diff, q, p.depth, luma);
-        b.cost = 0;
-        for (b.diff) |level| b.cost += @abs(level);
-        var recon = b.diff;
+        coded.* = !std.mem.allEqual(i16, coeff, 0);
+        if (!coded.*) return 0;
+        var scratch: [1024]i16 = undefined;
+        const recon = scratch[0 .. n * n];
         if (w.qp) |q| {
-            if (b.cost != 0) transform.inverse(&recon, 4, q, p.depth, luma, false, null);
+            transform.quantize(coeff, n, q, p.depth, luma);
+            coded.* = !std.mem.allEqual(i16, coeff, 0);
+        }
+        @memcpy(recon, coeff);
+        if (w.qp) |q| {
+            if (coded.*) transform.inverse(recon, n, q, p.depth, luma, false, null);
         }
         const peak = (@as(i32, 1) << @intCast(p.depth)) - 1;
         var sse: u64 = 0;
-        for (0..4) |j| for (p.row(v + j)[x..][0..4], 0..) |*sample, i| {
-            const k = 4 * j + i;
+        for (0..n) |j| for (p.row(v + j)[x..][0..n], 0..) |*sample, i| {
+            const k = n * j + i;
             const value = @as(i32, sample.*);
             const decoded = std.math.clamp(value + recon[k], 0, peak);
-            const delta = value + original[k] - decoded;
-            if (x + i < w.src.width and y + j < w.src.height) sse += @intCast(delta * delta);
+            if (x + i < w.src.width and y + j < w.src.height) {
+                const delta = @as(i32, w.src.row(y + j)[x + i]) - decoded;
+                sse += @intCast(delta * delta);
+            }
             sample.* = @intCast(decoded);
         };
         return sse;
     }
 };
 
+// The 21 possible internal nodes of a 32 -> 4 quadtree fit in a word.
+// Coefficients occupy disjoint Morton intervals at the selected leaves.
 const Unit = struct {
-    area: Region,
     left: u8,
     above: u8,
     bypass: bool,
     luma: u8 = 1,
     chroma: u8 = 1,
     index: u8 = 0,
-    groups: [4]enc.Group = @splat(.{}),
+    splits: u32 = 0,
 
-    fn count(u: *const Unit) usize {
-        return if (u.area.size == 16) 4 else 1;
+    fn split(u: Unit, r: Region) bool {
+        return r.size > 4 and u.splits & (@as(u32, 1) << @intCast(r.id)) != 0;
     }
 
-    fn evaluate(u: *Unit, w: *Window, component: usize, mode: u8) u64 {
-        w.clear(u.area);
-        var distortion: u64 = 0;
-        const cols = 2 / w.dx;
-        const n = cols * (2 / w.dy);
-        for (u.groups[0..u.count()], 0..) |*group, k| {
-            const region = u.area.child(k);
-            group.present[component] = false;
-            for (group.blocks[component][0..n], 0..) |*b, i| {
-                const x = region.x / w.dx + 4 * (i % cols);
-                const y = region.y / w.dy + 4 * (i / cols);
-                distortion += w.block(x, y, mode, component == 0, b);
-                if (b.cost != 0) group.present[component] = true;
-            }
-        }
-        return distortion;
-    }
-
-    // The same syntax routine drives the fractional bit counter and
-    // the final arithmetic writer. A 16x16 transform is implicitly split.
-    fn emit(u: *const Unit, a: anytype, c: *Contexts, fmt: u32) !void {
-        const depth: usize = @intFromBool(u.area.size == 16);
+    fn header(u: Unit, r: Region, a: anytype, c: *Contexts, fmt: u32) !void {
         if (u.bypass) try a.decision(&c.transquant_bypass, true);
-        if (depth == 0) try a.decision(&c.part_mode, true);
+        if (r.size == 8) try a.decision(&c.part_mode, true);
         try enc.modeBits(a, c, u.luma, u.left, u.above);
         if (fmt != 0) {
             try a.decision(&c.chroma_mode, u.index != 0);
             if (u.index != 0) try a.bypassBits(u.index - 1, 2);
         }
-        var parent = [_]bool{ true, true };
-        if (depth == 1 and fmt != 0) {
-            for (&parent, 0..) |*flag, k| {
-                flag.* = false;
-                for (&u.groups) |*g| flag.* = flag.* or g.present[1 + k];
-                try a.decision(&c.cbf_chroma[0], flag.*);
+    }
+};
+
+const Flags = struct {
+    y: bool = false,
+    uv: [2][2]bool = .{ .{ false, false }, .{ false, false } },
+
+    fn present(f: Flags, k: usize) bool {
+        return f.uv[k][0] or f.uv[k][1];
+    }
+};
+
+const Tree = struct {
+    flags: [85]Flags = @splat(.{}),
+    coeff: [3][1024]i16 = undefined,
+
+    fn luma(t: *Tree, w: *Window, r: Region, u: Unit) u64 {
+        if (u.split(r)) {
+            var d: u64 = 0;
+            for (0..4) |i| d += t.luma(w, r.child(i), u);
+            return d;
+        }
+        return w.block(r.x, r.y, r.size, u.luma, true, t.coeff[0][r.off..][0 .. r.size * r.size], &t.flags[r.id].y);
+    }
+
+    fn chroma(t: *Tree, planes: *[3]Window, r: Region, u: Unit) u64 {
+        const f = &t.flags[r.id];
+        f.uv = (Flags{}).uv;
+        var d: u64 = 0;
+        // Subsampled chroma stops at the 8x8 luma node.
+        if (u.split(r) and r.size > 4 * planes[1].dx) {
+            for (0..4) |i| {
+                const child = r.child(i);
+                d += t.chroma(planes, child, u);
+                for (0..2) |k| f.uv[k][0] = f.uv[k][0] or t.flags[child.id].present(k);
+            }
+        } else {
+            for (planes[1..], 0..) |*w, k| {
+                const n = r.size / w.dx;
+                for (0..w.dx / w.dy) |i| {
+                    const off = r.off + i * n * n;
+                    d += w.block(r.x / w.dx, r.y / w.dy + i * n, n, u.chroma, false, t.coeff[1 + k][off..][0 .. n * n], &f.uv[k][i]);
+                }
             }
         }
-        for (u.groups[0..u.count()]) |*g| {
-            try g.emit(a, c, fmt, depth, parent, u.luma, u.chroma);
-        }
+        return d;
     }
+
+    fn emit(t: *const Tree, r: Region, u: Unit, a: anytype, c: *Contexts, fmt: u32, depth: usize, parent: [2]bool) std.mem.Allocator.Error!void {
+        const log = r.log();
+        const split = u.split(r);
+        const f = t.flags[r.id];
+        if (log > 2) try a.decision(&c.split_transform[5 - log], split);
+        const color = fmt != 0 and (log > 2 or fmt == 3);
+        if (color) for (parent, 0..) |enabled, k| {
+            if (!enabled) continue;
+            try a.decision(&c.cbf_chroma[depth], f.uv[k][0]);
+            if (fmt == 2 and (!split or log == 3)) try a.decision(&c.cbf_chroma[depth], f.uv[k][1]);
+        };
+        if (split) {
+            for (0..4) |i| try t.emit(r.child(i), u, a, c, fmt, depth + 1, .{ f.present(0), f.present(1) });
+            // Emit shared chroma immediately after the last luma child.
+            if (log != 3 or fmt == 3) return;
+        } else {
+            try a.decision(&c.cbf_luma[@intFromBool(depth == 0)], f.y);
+            if (f.y) try residual.encode(a, c, log, false, if (log < 4) u.luma else 0, t.coeff[0][r.off..][0 .. r.size * r.size]);
+        }
+        if (!color) return;
+        const cl = if (fmt == 3) log else log - 1;
+        const area = @as(usize, 1) << @intCast(2 * cl);
+        for (f.uv, 1..) |pair, k| for (pair, 0..) |coded, i| {
+            if (coded) try residual.encode(a, c, cl, true, if (log < 4) u.chroma else 0, t.coeff[k][r.off + i * area ..][0..area]);
+        };
+    }
+
+    // Compare the leaf against four independently optimized children.
+    // The losing branch's samples must never become prediction references.
+    fn partition(t: *Tree, w: *Window, r: Region, u: *Unit, state: *Trial, depth: usize, lambda: u64) !void {
+        var leaf = state.*;
+        leaf.sse += t.luma(w, r, u.*);
+        try t.emit(r, u.*, &leaf.a, &leaf.c, 0, depth, @splat(false));
+        if (r.size > 4) {
+            const saved = u.splits;
+            u.splits |= @as(u32, 1) << @intCast(r.id);
+            w.clear(r);
+            try state.a.decision(&state.c.split_transform[5 - r.log()], true);
+            for (0..4) |i| try t.partition(w, r.child(i), u, state, depth + 1, lambda);
+            if (state.cost(lambda) < leaf.cost(lambda)) return;
+            u.splits = saved;
+            w.clear(r);
+            _ = t.luma(w, r, u.*);
+        }
+        state.* = leaf;
+    }
+};
+
+const Boundary = struct {
+    modes: [4]u8 = @splat(1),
+    depths: [4]u8 = @splat(0),
+
+    fn update(b: *Boundary, start: usize, r: Region, mode: u8) void {
+        @memset(b.modes[start..][0 .. r.size / 8], mode);
+        @memset(b.depths[start..][0 .. r.size / 8], @intCast(5 - r.log()));
+    }
+};
+
+const State = struct {
+    trial: Trial,
+    left: Boundary = .{},
+    top: Boundary = .{},
+};
+
+const Decision = struct {
+    inc: ?usize,
+    unit: ?Unit = null,
 };
 
 const Search = struct {
@@ -156,32 +255,46 @@ const Search = struct {
     planes: [3]Window = undefined,
     fmt: u32,
     lambda: u64,
-    left: [2]u8 = @splat(1),
-    top: [2]u8 = @splat(1),
+    scratch: Tree = .{},
+    plan: [21]Decision = undefined,
 
     fn components(s: *Search) []Window {
         return s.planes[0..if (s.fmt == 0) @as(usize, 1) else 3];
     }
 
-    fn chroma(s: *Search, u: *Unit, index: u8) u64 {
-        u.index = index;
-        u.chroma = intra.chromaPrediction(u.luma, s.fmt, index);
-        return u.evaluate(&s.planes[1], 1, u.chroma) + u.evaluate(&s.planes[2], 2, u.chroma);
+    fn clear(s: *Search, r: Region) void {
+        for (s.components()) |*w| w.clear(r);
     }
 
-    fn choose(s: *Search, r: Region, state: *Trial, u: *Unit) !void {
-        const row = (r.y / 8) % 2;
-        const col = (r.x / 8) % 2;
-        u.* = .{ .area = r, .left = s.left[row], .above = s.top[col], .bypass = s.planes[0].qp == null };
+    fn restore(s: *Search, r: Region, u: Unit) void {
+        s.clear(r);
+        _ = s.scratch.luma(&s.planes[0], r, u);
+        if (s.fmt != 0) _ = s.scratch.chroma(&s.planes, r, u);
+    }
+
+    fn chroma(s: *Search, r: Region, u: *Unit, index: u8) u64 {
+        u.index = index;
+        u.chroma = intra.chromaPrediction(u.luma, s.fmt, index);
+        for (s.planes[1..]) |*w| w.clear(r);
+        return s.scratch.chroma(&s.planes, r, u.*);
+    }
+
+    fn choose(s: *Search, r: Region, state: *State) !Unit {
+        const row = (r.y / 8) % 4;
+        const col = (r.x / 8) % 4;
+        var u = Unit{ .left = state.left.modes[row], .above = state.top.modes[col], .bypass = s.planes[0].qp == null };
+        const t = &s.scratch;
+        const w = &s.planes[0];
         var best: u64 = std.math.maxInt(u64);
         var mode: u8 = 0;
-        // Search luma first, then all five chroma syntax choices with
-        // that luma direction fixed. Every trial starts at the same state.
+        // Rank all directions on a single transform, then optimize the
+        // luma tree and evaluate chroma choices on that shared geometry.
         for (0..35) |m| {
-            var candidate = state.*;
+            var candidate = state.trial;
             u.luma = @intCast(m);
-            candidate.sse += u.evaluate(&s.planes[0], 0, u.luma);
-            try u.emit(&candidate.a, &candidate.c, 0);
+            candidate.sse += t.luma(w, r, u);
+            try u.header(r, &candidate.a, &candidate.c, 0);
+            try t.emit(r, u, &candidate.a, &candidate.c, 0, 0, @splat(true));
             const cost = candidate.cost(s.lambda);
             if (cost < best) {
                 best = cost;
@@ -189,63 +302,85 @@ const Search = struct {
             }
         }
         u.luma = mode;
-        state.sse += u.evaluate(&s.planes[0], 0, mode);
-        if (s.fmt != 0) {
+        w.clear(r);
+        var luma = state.trial;
+        try u.header(r, &luma.a, &luma.c, 0);
+        try t.partition(w, r, &u, &luma, 0, s.lambda);
+        if (s.fmt == 0) {
+            state.trial = luma;
+        } else {
+            state.trial.sse = luma.sse;
             best = std.math.maxInt(u64);
             var index: u8 = 0;
             for (0..5) |i| {
-                var candidate = state.*;
-                candidate.sse += s.chroma(u, @intCast(i));
-                try u.emit(&candidate.a, &candidate.c, s.fmt);
+                var candidate = state.trial;
+                candidate.sse += s.chroma(r, &u, @intCast(i));
+                try u.header(r, &candidate.a, &candidate.c, s.fmt);
+                try t.emit(r, u, &candidate.a, &candidate.c, s.fmt, 0, @splat(true));
                 const cost = candidate.cost(s.lambda);
                 if (cost < best) {
                     best = cost;
                     index = @intCast(i);
                 }
             }
-            state.sse += s.chroma(u, index);
+            state.trial.sse += s.chroma(r, &u, index);
+            try u.header(r, &state.trial.a, &state.trial.c, s.fmt);
+            try t.emit(r, u, &state.trial.a, &state.trial.c, s.fmt, 0, @splat(true));
         }
-        try u.emit(&state.a, &state.c, s.fmt);
-        @memset(s.left[row..][0 .. r.size / 8], mode);
-        @memset(s.top[col..][0 .. r.size / 8], mode);
+        state.left.update(row, r, mode);
+        state.top.update(col, r, mode);
+        return u;
     }
 
-    fn tree(s: *Search, a: *write.Arithmetic, c: *Contexts, r: Region, inc: usize) !bool {
-        const p = s.planes[0].rec;
-        const full = r.x + 16 <= p.width and r.y + 16 <= s.height;
-        const start = Trial{ .a = .{ .range = a.range }, .c = c.* };
-        var whole = start;
-        var parent: Unit = undefined;
-        if (full) {
-            const left = s.left;
-            try whole.a.decision(&whole.c.split_cu[inc], false);
-            try s.choose(r, &whole, &parent);
-            // Split trials must not see any of the parent's reconstruction.
-            for (s.components()) |*w| w.clear(r);
-            s.left = left;
-            s.top = @splat(1);
+    fn inside(s: *Search, r: Region) bool {
+        return r.x < s.planes[0].rec.width and r.y < s.height;
+    }
+
+    fn tree(s: *Search, state: *State, r: Region) !void {
+        const entry = &s.plan[r.id];
+        entry.* = .{ .inc = null };
+        if (r.size == 8) {
+            entry.unit = try s.choose(r, state);
+            return;
         }
-        var split = start;
-        if (full) try split.a.decision(&split.c.split_cu[inc], true);
-        var units: [4]Unit = undefined;
-        var n: usize = 0;
+        var whole = state.*;
+        var unit: Unit = undefined;
+        const full = r.x + r.size <= s.planes[0].rec.width and r.y + r.size <= s.height;
+        if (full) {
+            const depth = 5 - r.log();
+            const inc = @as(usize, @intFromBool(state.left.depths[r.y / 8 % 4] > depth)) + @intFromBool(state.top.depths[r.x / 8 % 4] > depth);
+            entry.inc = inc;
+            try whole.trial.a.decision(&whole.trial.c.split_cu[inc], false);
+            unit = try s.choose(r, &whole);
+            s.clear(r);
+            try state.trial.a.decision(&state.trial.c.split_cu[inc], true);
+        }
         for (0..4) |i| {
             const child = r.child(i);
-            if (child.x >= p.width or child.y >= s.height) continue;
-            try s.choose(child, &split, &units[n]);
-            n += 1;
+            if (s.inside(child)) try s.tree(state, child);
         }
-        const divide = !full or split.cost(s.lambda) < whole.cost(s.lambda);
-        if (full) try a.decision(&c.split_cu[inc], divide);
-        if (divide) {
-            for (units[0..n]) |*u| try u.emit(a, c, s.fmt);
+        if (full and whole.trial.cost(s.lambda) <= state.trial.cost(s.lambda)) {
+            state.* = whole;
+            entry.unit = unit;
+            s.restore(r, unit);
+        }
+    }
+
+    // Only the compact decisions survive trials. Regenerate coefficients
+    // in coding order so the CTU needs just one shared scratch buffer.
+    fn replay(s: *Search, a: *write.Arithmetic, c: *Contexts, r: Region) !void {
+        const entry = s.plan[r.id];
+        if (entry.inc) |inc| try a.decision(&c.split_cu[inc], entry.unit == null);
+        if (entry.unit) |u| {
+            s.restore(r, u);
+            try u.header(r, a, c, s.fmt);
+            try s.scratch.emit(r, u, a, c, s.fmt, 0, @splat(true));
         } else {
-            _ = parent.evaluate(&s.planes[0], 0, parent.luma);
-            if (s.fmt != 0) _ = s.chroma(&parent, parent.index);
-            s.left = @splat(parent.luma);
-            try parent.emit(a, c, s.fmt);
+            for (0..4) |i| {
+                const child = r.child(i);
+                if (s.inside(child)) try s.replay(a, c, child);
+            }
         }
-        return divide;
     }
 };
 
@@ -253,8 +388,8 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
     var a = write.Arithmetic{ .stream = stream };
     var c = Contexts.init(qp orelse 26);
     var search = Search{ .height = l.height, .fmt = l.format, .lambda = multiplier(qp, pic.y.depth) };
-    const yn: usize = 17 * l.width;
-    const cn = if (l.format == 0) 0 else (16 / l.dy + 1) * (l.width / l.dx);
+    const yn: usize = 33 * l.width;
+    const cn = if (l.format == 0) 0 else (32 / l.dy + 1) * (l.width / l.dx);
     const buf = try stream.allocator.alloc(u16, yn + 2 * cn);
     defer stream.allocator.free(buf);
     const src = [_]?Plane{ pic.y, pic.cb, pic.cr };
@@ -270,7 +405,7 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
             .rec = .{
                 .samples = if (k == 0) buf[0..yn] else buf[yn + (k - 1) * cn ..][0..cn],
                 .width = width,
-                .height = 16 / dy + 1,
+                .height = 32 / dy + 1,
                 .stride = width,
                 .depth = depth,
             },
@@ -281,19 +416,23 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
         };
     }
     // Split context crosses CTU rows. The luma MPM above a CTU is DC.
-    var above: [4096]bool = @splat(false);
+    var above: [8192]u8 = @splat(0);
     var y: usize = 0;
-    while (y < l.height) : (y += 16) {
+    while (y < l.height) : (y += 32) {
         for (search.components()) |*w| w.beginRow(y == 0);
-        var left = false;
-        search.left = @splat(1);
+        var left = Boundary{};
         var x: usize = 0;
-        while (x < l.width) : (x += 16) {
-            search.top = @splat(1);
-            const inc = @as(usize, @intFromBool(left)) + @intFromBool(above[x / 16]);
-            left = try search.tree(&a, &c, .{ .x = x, .y = y, .size = 16 }, inc);
-            above[x / 16] = left;
-            try a.terminate(x + 16 >= l.width and y + 16 >= l.height);
+        while (x < l.width) : (x += 32) {
+            const r = Region{ .x = x, .y = y, .size = 32 };
+            const top = above[x / 8 ..][0..4];
+            var state = State{ .trial = .{ .a = .{ .range = a.range }, .c = c }, .left = left, .top = .{ .depths = top.* } };
+            try search.tree(&state, r);
+            left = state.left;
+            top.* = state.top.depths;
+            search.clear(r);
+            try search.replay(&a, &c, r);
+            std.debug.assert(a.range == state.trial.a.range);
+            try a.terminate(x + 32 >= l.width and y + 32 >= l.height);
         }
     }
 }
@@ -324,18 +463,13 @@ test "all 35 luma modes and five chroma choices are selectable" {
         for (modes, 0..) |mode, index| {
             for (s.components(), 0..) |*w, k| {
                 w.clear(area);
-                for (0..4) |i| {
-                    predict.reconstruct(w.rec, .{ .left = 0, .top = 0, .right = 24, .bottom = 17 }, 8 + 4 * (i % 2), 1 + 4 * (i / 2), 4, if (k == 0) luma else mode, k == 0, false, false, null);
-                }
+                predict.reconstruct(w.rec, .{ .left = 0, .top = 0, .right = 24, .bottom = 17 }, 8, 1, 8, if (k == 0) luma else mode, k == 0, true, false, null);
                 for (0..8) |j| @memcpy(w.src.row(j)[8..16], w.rec.row(j + 1)[8..16]);
             }
-            s.left = @splat(1);
-            s.top = @splat(1);
-            var state = Trial{ .a = .{ .range = 510 }, .c = Contexts.init(26) };
-            var u: Unit = undefined;
-            try s.choose(area, &state, &u);
+            var state = State{ .trial = .{ .a = .{ .range = 510 }, .c = Contexts.init(26) } };
+            const u = try s.choose(area, &state);
             try std.testing.expectEqual(luma, u.luma);
-            try std.testing.expect(!u.groups[0].present[0]);
+            try std.testing.expect(!s.scratch.flags[0].y);
             try std.testing.expectEqual(mode, u.chroma);
             try std.testing.expectEqual(index, u.index);
         }

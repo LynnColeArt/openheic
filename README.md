@@ -156,11 +156,16 @@ The packed, planar and Annex B encoders accept `.search` independently of
 depth. Auxiliary samples remain lossless.
 
 - `.fast` (default) uses 8×8 coding units, ranks DC, horizontal and vertical
-  prediction by absolute residuals, and derives chroma from luma.
-- `.full` compares a 16×16 coding unit with four 8×8 units. Each candidate
-  searches planar, DC and all 33 angular luma modes, then tests all five
-  chroma choices for the selected luma mode. Partial coding-tree units
-  split at the coded picture boundary. Both paths use 4×4 transforms.
+  prediction by absolute residuals, derives chroma from luma and uses
+  4×4 transforms.
+- `.full` recursively compares 32×32, 16×16 and 8×8 coding units.
+  Partial units split at the coded picture boundary. Within each candidate
+  the encoder ranks planar, DC and all 33 angular luma modes using one
+  transform. With that direction fixed, it compares each luma transform
+  with four independently optimized children down to 4×4. A single coding
+  unit can mix transform sizes. The encoder then tests all five chroma
+  choices on the selected tree and scores the complete coding unit.
+  Subsampled chroma stops splitting at 4×4, with paired blocks for 4:2:2.
 
 Full search minimizes `D + λR`. Distortion is squared reconstruction
 error before deblocking. Rate is estimated from CABAC interval changes
@@ -320,15 +325,16 @@ Range signalling defaults to full range and never changes sample values.
 - Each visible dimension must be between 1 and 65,528. Edge replication
   and an SPS conformance window preserve non-block-aligned dimensions.
 - Use `.search = .full` for adaptive partitions and all intra modes.
-  Lossless mode CABAC-codes exact 4×4 residuals with transquant bypass.
+  Lossless mode CABAC-codes exact residuals with transquant bypass.
   It signals a Range Extensions still-picture profile. Decoders limited
   to Main or Main 10 may reject this profile.
 
 For a lossy stream, use `heic.hevc.encodeIntra(allocator, picture,
-.{ .compression = .{ .qp = 26 } })`. It uses 4×4 integer sine transforms
-for luma and cosine transforms for chroma, quantizes the coefficients
-and reconstructs each block before predicting its neighbors. A rolling
-buffer holds 17 rows per plane. Deblocking is enabled for lossy output.
+.{ .compression = .{ .qp = 26 } })`. The encoder uses an integer sine
+transform for 4×4 luma and integer cosine transforms for all other blocks.
+It quantizes the coefficients and reconstructs each block before predicting
+its neighbors. The rolling buffer holds up to 17 rows per plane in fast
+search and 33 in full search. Deblocking is enabled for lossy output.
 The stream contains one picture. Use `heic.encode` above for a complete file.
 
 ## Extract a depth map
