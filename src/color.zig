@@ -1,4 +1,4 @@
-//! H.273 matrix conversion into source-encoded RGB. No transfer curve or
+//! H.273 matrix conversion for source-encoded RGB. No transfer curve or
 //! display profile is applied here.
 const std = @import("std");
 const hevc = @import("hevc.zig");
@@ -28,7 +28,18 @@ pub const Format = enum {
     }
 };
 
-// Phases are in quarter chroma-sample units. Keep four fractional bits
+// Offsets in quarter chroma-sample units relative to the top-left luma
+// sample. The downsampler and upsampler must agree on these positions.
+pub fn chromaPhase(location: u8) ![2]u8 {
+    return .{ location & 1, switch (location) {
+        0, 1 => 1,
+        2, 3 => 0,
+        4, 5 => 2,
+        else => return error.InvalidChromaLocation,
+    } };
+}
+
+// Keep four fractional bits
 // through interpolation to avoid rounding before the matrix multiply.
 const Axis = struct {
     lo: usize,
@@ -51,6 +62,20 @@ fn sample(p: hevc.Plane, x: Axis, y: Axis) i32 {
     const u = (4 - x.fraction) * a[x.lo] + x.fraction * a[x.hi];
     const v = (4 - x.fraction) * b[x.lo] + x.fraction * b[x.hi];
     return (4 - y.fraction) * u + y.fraction * v;
+}
+
+// Exact decimal H.273 weights shared by both matrix directions.
+pub const denominator = 10000;
+pub fn coefficients(matrix: u16) ![2]i64 {
+    return switch (matrix) {
+        0 => .{ 0, 0 },
+        1 => .{ 2126, 722 },
+        4 => .{ 3000, 1100 },
+        2, 5, 6 => .{ 2990, 1140 },
+        7 => .{ 2120, 870 },
+        9 => .{ 2627, 593 },
+        else => error.UnsupportedMatrix,
+    };
 }
 
 const unit = 1 << 20;
@@ -82,29 +107,18 @@ pub const Converter = struct {
         const yscale = limit / @as(f64, @floatFromInt(if (c.full_range) 256 * ystep - 1 else 219 * ystep));
         const cscale = limit / @as(f64, @floatFromInt(if (c.full_range) 256 * cstep - 1 else 224 * cstep));
         const matrix = if (fmt == 0) 6 else c.matrix;
-        const weights: [2]f64 = switch (matrix) {
-            0 => if (fmt == 3 and pic.y.depth == pic.cb.?.depth) .{ 0, 0 } else return error.UnsupportedMatrix,
-            1 => .{ 0.2126, 0.0722 },
-            4 => .{ 0.30, 0.11 },
-            2, 5, 6 => .{ 0.299, 0.114 },
-            7 => .{ 0.212, 0.087 },
-            9 => .{ 0.2627, 0.0593 },
-            else => return error.UnsupportedMatrix,
-        };
-        const kr = weights[0];
-        const kb = weights[1];
+        if (matrix == 0 and (fmt != 3 or pic.y.depth != pic.cb.?.depth)) return error.UnsupportedMatrix;
+        const weights = try coefficients(matrix);
+        const kr = @as(f64, @floatFromInt(weights[0])) / denominator;
+        const kb = @as(f64, @floatFromInt(weights[1])) / denominator;
         const kg = 1 - kr - kb;
+        const phase = try chromaPhase(c.chroma_location);
         return .{
             .method = method,
             .dx = fmt == 1 or fmt == 2,
             .dy = fmt == 1,
-            .phase_x = if (fmt == 1) c.chroma_location & 1 else 0,
-            .phase_y = switch (c.chroma_location) {
-                0, 1 => 1,
-                2, 3 => 0,
-                4, 5 => 2,
-                else => return error.InvalidChromaLocation,
-            },
+            .phase_x = if (fmt == 1) phase[0] else 0,
+            .phase_y = phase[1],
             .max = max,
             .black = if (c.full_range) 0 else 16 * ystep,
             .center = 128 * cstep,

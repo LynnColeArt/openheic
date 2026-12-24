@@ -166,11 +166,13 @@ const Layer = struct {
     first: Coded,
     owned: ?[]u8 = null,
     grid: ?Tiles = null,
+    canvas: ?TileSize = null,
 
     fn count(l: *const Layer) usize {
         return if (l.grid) |g| 1 + g.rows * g.columns else 1;
     }
     fn size(l: *const Layer) TileSize {
+        if (l.canvas) |size_override| return size_override;
         if (l.grid) |g| return .{ .width = @intCast(g.pic.y.width), .height = @intCast(g.pic.y.height) };
         return .{ .width = l.first.width, .height = l.first.height };
     }
@@ -196,15 +198,16 @@ const Plan = struct {
         p.items += l.count();
     }
 
-    fn encodeLayer(p: *Plan, role: Role, pic: hevc.Picture, tile: ?TileSize, options: hevc.EncodeOptions) !void {
+    fn encodeLayer(p: *Plan, role: Role, pic: hevc.Picture, tile: ?TileSize, options: hevc.EncodeOptions, canvas: ?TileSize) !void {
         const w = if (tile) |t| @min(t.width, pic.y.width) else pic.y.width;
         const h = if (tile) |t| @min(t.height, pic.y.height) else pic.y.height;
         if (tile != null and (w == 0 or h == 0)) return error.InvalidTileSize;
         const tiles = try Tiles.init(pic, options, w, h);
         const bytes = try tiles.first(p.a);
         errdefer p.a.free(bytes);
-        try p.add(role, bytes, if (tiles.columns * tiles.rows > 1) tiles else null);
+        try p.add(role, bytes, if (canvas != null or tiles.columns * tiles.rows > 1) tiles else null);
         p.layers[p.len - 1].owned = bytes;
+        p.layers[p.len - 1].canvas = canvas;
     }
 
     fn finish(p: *Plan, color: Color, icc: ?[]const u8, rep: ?sei.Representation, xmp: ?[]const u8) ![]u8 {
@@ -228,12 +231,18 @@ fn mono(y: hevc.Plane) hevc.Picture {
 
 /// Encode losslessly and return a complete file owned by the caller.
 pub fn encode(a: Allocator, primary: hevc.Picture, opts: Options) ![]u8 {
+    return encodeCanvas(a, primary, opts, null);
+}
+
+// A subsampled picture may have one replicated column or row. A grid
+// descriptor clips it to the source dimensions, even for a single tile.
+pub fn encodeCanvas(a: Allocator, primary: hevc.Picture, opts: Options, canvas: ?TileSize) ![]u8 {
     var p = Plan{ .a = a };
     defer p.deinit();
-    try p.encodeLayer(.primary, primary, opts.tile_size, .{ .full_range = opts.color.full_range, .chroma_location = opts.color.chroma_location });
-    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{});
+    try p.encodeLayer(.primary, primary, opts.tile_size, .{ .full_range = opts.color.full_range, .chroma_location = opts.color.chroma_location }, canvas);
+    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{}, null);
     if (opts.depth) |d| {
-        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{});
+        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{}, null);
         return p.finish(opts.color, opts.icc_profile, d.representation, d.xmp);
     }
     return p.finish(opts.color, opts.icc_profile, null, null);

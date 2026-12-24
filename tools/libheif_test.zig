@@ -99,3 +99,58 @@ test "libheif preserves YCbCr, alpha and nonlinear depth with and without grids"
         }
     }
 }
+
+test "libheif reads packed RGBA and odd-size chroma grids" {
+    try check(c.heif_init(null));
+    defer c.heif_deinit();
+    const w = 131;
+    const h = 99;
+    var pixels: [w * h * 4]u8 = undefined;
+    for (&pixels, 0..) |*v, i| v.* = @truncate(i * 17 + i / 23);
+    const opts = c.heif_decoding_options_alloc() orelse return error.OutOfMemory;
+    defer c.heif_decoding_options_free(opts);
+    if (opts.*.version < 10) return error.LibheifMissingNclxPassthrough;
+    opts.*.output_image_nclx_profile_passthrough = 1;
+    for ([_]heic.Chroma{ .rgb, .yuv444, .yuv422, .yuv420 }) |chroma| {
+        for ([_]bool{ false, true }) |tiled| {
+            const bytes = try heic.encodePixels(t.allocator, .{ .width = w, .height = h, .pixels = &pixels, .format = .rgba8 }, .{ .chroma = chroma, .tile_size = if (tiled) .{ .width = 64, .height = 64 } else null });
+            defer t.allocator.free(bytes);
+            const ctx = c.heif_context_alloc() orelse return error.OutOfMemory;
+            defer c.heif_context_free(ctx);
+            try check(c.heif_context_read_from_memory_without_copy(ctx, bytes.ptr, bytes.len, null));
+            var handle: ?*c.heif_image_handle = null;
+            try check(c.heif_context_get_primary_image_handle(ctx, &handle));
+            defer c.heif_image_handle_release(handle);
+            var img: ?*c.heif_image = null;
+            defer if (img) |p| c.heif_image_release(p);
+            if (chroma == .rgb) {
+                try check(c.heif_decode_image(handle, &img, c.heif_colorspace_RGB, c.heif_chroma_interleaved_RGBA, opts));
+                var stride: usize = 0;
+                const data = c.heif_image_get_plane_readonly2(img, c.heif_channel_interleaved, &stride) orelse return error.MissingPlane;
+                try t.expectEqual(w, c.heif_image_get_width(img, c.heif_channel_interleaved));
+                try t.expectEqual(h, c.heif_image_get_height(img, c.heif_channel_interleaved));
+                try t.expect(stride >= 4 * w);
+                for (0..h) |j| try t.expectEqualSlices(u8, pixels[j * w * 4 ..][0 .. w * 4], data[j * stride ..][0 .. w * 4]);
+            } else {
+                const fmt: c.heif_chroma = switch (chroma) {
+                    .yuv444 => c.heif_chroma_444,
+                    .yuv422 => c.heif_chroma_422,
+                    .yuv420 => c.heif_chroma_420,
+                    else => unreachable,
+                };
+                try check(c.heif_decode_image(handle, &img, c.heif_colorspace_YCbCr, fmt, opts));
+                var file = try heic.parse(t.allocator, bytes);
+                defer file.deinit();
+                var native = try heic.decodePlanes(t.allocator, &file, file.primary_id, 20000);
+                defer native.deinit();
+                try compare(img.?, c.heif_channel_Y, native.planes.y);
+                try compare(img.?, c.heif_channel_Cb, native.planes.cb.?);
+                try compare(img.?, c.heif_channel_Cr, native.planes.cr.?);
+                const mask = (try heic.alphaItem(&file, file.primary_id)).?;
+                var alpha = try heic.decodePlanes(t.allocator, &file, mask.id, 20000);
+                defer alpha.deinit();
+                try compare(img.?, c.heif_channel_Alpha, alpha.planes.y);
+            }
+        }
+    }
+}

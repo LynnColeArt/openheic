@@ -44,7 +44,68 @@ meet the single-slice intra restrictions below. Color conversion uses
 RGB retains the source transfer curve and primaries. Use `source_color` and
 `icc_profile` for downstream color management or HDR tone mapping.
 
-## Write a HEIC file
+## Encode packed RGB or RGBA
+
+`heic.encodePixels` borrows a `heic.Pixels` view and returns a complete
+HEIC file. Free the result with `allocator.free(bytes)`. The defaults
+preserve every 8-bit RGB or RGBA channel, including hidden color at zero
+opacity. Supply straight RGBA. Alpha is stored as a full-resolution
+monochrome auxiliary image.
+
+```zig
+pub fn writeRgba(
+    allocator: std.mem.Allocator,
+    pixels: []const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+) ![]u8 {
+    return heic.encodePixels(allocator, .{
+        .pixels = pixels,
+        .width = width,
+        .height = height,
+        .stride = stride,
+        .format = .rgba8,
+    }, .{});
+}
+```
+
+The default format is `.rgb8`. Omit `.stride` for tightly packed rows or
+supply the distance in bytes between row starts. For `.rgb16le` and
+`.rgba16le`, channels span 0–65535 and are rounded to 12 bits by default.
+Set `.bit_depth` to 8, 10 or 12 to override the stored precision.
+
+Choose `.chroma` in the last argument to control conversion.
+
+| Mode | Stored components | Default sampling |
+| --- | --- | --- |
+| `.rgb` (default) | Identity matrix, G/B/R plane order | Full resolution |
+| `.yuv444` | YCbCr | Full resolution |
+| `.yuv422` | YCbCr | Half-width chroma, aligned with even columns |
+| `.yuv420` | YCbCr | One centered chroma sample per 2×2 block |
+
+For example, pass `.{ .chroma = .yuv420, .bit_depth = 10 }` for 10-bit
+4:2:0. The HEVC coding step preserves the resulting planes exactly.
+YCbCr rounding, subsampling and reducing bit depth can change RGB values.
+
+The default color tags describe sRGB with full range. YCbCr uses the
+BT.709 matrix by default. An explicit `.color` replaces these defaults.
+Use matrix 0 for RGB, or a supported YCbCr matrix such as 6 (BT.601),
+1 (BT.709) or 9 (BT.2020 non-constant luminance). Primaries, transfer
+and ICC profile describe the source. The encoder does no gamut or
+transfer conversion.
+
+Centered chroma averages adjacent pixels. Co-sited chroma uses a
+1:2:1 filter. For 4:2:0, `.color.chroma_location` selects HEVC locations
+0–5. Filtering precedes quantization and tiling. At odd image edges,
+the writer repeats the last row or column as needed and clips the grid
+to the requested size, even for a single tile.
+
+`heic.PixelEncodeOptions` also accepts `.tile_size`, `.icc_profile` and
+`.depth` as described below. The conversion allocates a full planar
+image, including alpha when present.
+
+## Write a HEIC file from planar samples
 
 Use `heic.encode(allocator, picture, .{})` for a single primary image.
 For a depth map, supply a monochrome plane of stored codes. Its dimensions
@@ -143,7 +204,8 @@ byte stride when comparing samples.
 
 The optional [interop test](tools/libheif_test.zig) checks full and limited
 range 4:2:0 with alpha and nonlinear depth at 8, 10 and 12 bits, both
-with and without grids. It requires libheif
+with and without grids. It also checks packed RGBA and odd-sized chroma
+grids. It requires libheif
 1.23.7 headers and a matching library with an HEVC decoder. Set `prefix`
 to that installation's root and run from the repository root.
 

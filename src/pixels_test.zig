@@ -1,0 +1,144 @@
+const std = @import("std");
+const t = std.testing;
+const a = t.allocator;
+const h = @import("root.zig");
+
+test "identity RGB preserves strided bytes, transparent colors and optional depth" {
+    const w = 19;
+    const rows = 13;
+    for ([_]h.PixelFormat{ .rgb8, .rgba8 }) |format| {
+        const width = w * format.pixelSize();
+        const stride = width + 3;
+        var data: [(w * 4 + 3) * rows]u8 = undefined;
+        for (&data, 0..) |*v, i| v.* = @truncate(83 * i + 7);
+        data[3] = 0;
+        var d = [_]u16{ 3, 4, 5 };
+        const bytes = try h.encodePixels(a, .{ .width = w, .height = rows, .pixels = data[0 .. stride * (rows - 1) + width], .stride = stride, .format = format }, .{
+            .tile_size = .{ .width = 12, .height = 9 },
+            .icc_profile = "test",
+            .depth = .{ .plane = .{ .samples = &d, .width = 3, .height = 1, .stride = 3, .depth = 8 } },
+        });
+        defer a.free(bytes);
+        var file = try h.parse(a, bytes);
+        defer file.deinit();
+        try t.expectEqual(format.alpha(), try h.alphaItem(&file, file.primary_id) != null);
+        try t.expect(try h.depthItem(&file, file.primary_id) != null);
+        var decoded = try h.decode(a, bytes, .{ .format = format });
+        defer decoded.deinit();
+        try t.expectEqual(0, decoded.source_color.matrix);
+        try t.expectEqualStrings("test", decoded.icc_profile.?);
+        for (0..rows) |j| try t.expectEqualSlices(u8, data[stride * j ..][0..width], decoded.row(j));
+    }
+}
+
+test "BT.601 limited range reference codes" {
+    const data = [_]u8{ 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255 };
+    const bytes = try h.encodePixels(a, .{ .width = 5, .height = 1, .pixels = &data }, .{ .chroma = .yuv444, .color = .{ .matrix = 6 } });
+    defer a.free(bytes);
+    var file = try h.parse(a, bytes);
+    defer file.deinit();
+    var image = try h.decodePlanes(a, &file, file.primary_id, 64);
+    defer image.deinit();
+    try t.expectEqualSlices(u16, &.{ 16, 235, 81, 145, 41 }, image.planes.y.row(0));
+    try t.expectEqualSlices(u16, &.{ 128, 128, 90, 54, 240 }, image.planes.cb.?.row(0));
+    try t.expectEqualSlices(u16, &.{ 128, 128, 240, 34, 110 }, image.planes.cr.?.row(0));
+}
+
+test "4:2:0 locations filter before rounding with clamped image edges" {
+    var data: [4 * 4 * 3]u8 = @splat(0);
+    data[2] = 240; // blue, Cb excursion +120 before filtering
+    for ([_]u16{ 173, 158, 196, 173, 151, 143 }, 0..) |expected, location| {
+        const bytes = try h.encodePixels(a, .{ .pixels = &data, .width = 4, .height = 4 }, .{
+            .chroma = .yuv420,
+            .color = .{ .full_range = true, .matrix = 9, .chroma_location = @intCast(location) },
+        });
+        defer a.free(bytes);
+        var f = try h.parse(a, bytes);
+        defer f.deinit();
+        var pic = try h.decodePlanes(a, &f, f.primary_id, 64);
+        defer pic.deinit();
+        try t.expectEqual(@as(u8, @intCast(location)), pic.source_color.chroma_location);
+        try t.expectEqualSlices(u16, &.{ expected, 128 }, pic.planes.cb.?.row(0));
+        try t.expectEqualSlices(u16, &.{ 128, 128 }, pic.planes.cb.?.row(1));
+    }
+}
+
+test "4:2:2 filter crosses tile seams and odd dimensions preserve straight alpha" {
+    var data: [11 * 3 * 4]u8 = @splat(0);
+    data[7 * 4 + 2] = 255;
+    for (0..33) |i| data[4 * i + 3] = @intCast(i);
+    const input = h.Pixels{ .pixels = &data, .width = 11, .height = 3, .format = .rgba8 };
+    for ([_]h.Chroma{ .yuv422, .yuv420 }) |mode| {
+        for ([_]bool{ false, true }) |tiled| {
+            const bytes = try h.encodePixels(a, input, .{ .chroma = mode, .tile_size = if (tiled) .{ .width = 8, .height = 2 } else null });
+            defer a.free(bytes);
+            var f = try h.parse(a, bytes);
+            defer f.deinit();
+            var pic = try h.decodePlanes(a, &f, f.primary_id, 128);
+            defer pic.deinit();
+            const cb = pic.planes.cb.?;
+            try t.expectEqual(6, cb.width);
+            if (mode == .yuv422) {
+                try t.expectEqual(3, cb.height);
+                try t.expectEqualSlices(u16, &.{ 128, 128, 128, 160, 160, 128 }, cb.row(0));
+            } else {
+                try t.expectEqual(2, cb.height);
+                try t.expectEqualSlices(u16, &.{ 128, 128, 128, 160, 128, 128 }, cb.row(0));
+            }
+            var img = try h.decode(a, bytes, .{ .format = .rgba8 });
+            defer img.deinit();
+            try t.expectEqual(11, img.width);
+            try t.expectEqual(3, img.height);
+            for (0..33) |i| try t.expectEqual(data[4 * i + 3], img.pixels[4 * i + 3]);
+        }
+    }
+}
+
+test "16-bit little-endian input scales each component once to 8, 10 or 12 bits" {
+    var buf: [16]u8 = undefined;
+    for ([_]h.PixelFormat{ .rgb16le, .rgba16le }) |format| {
+        for ([_]u16{ 0, 32768, 65535, 12345, 1, 0xabcd, 0x1234, 65535 }, 0..) |v, i|
+            std.mem.writeInt(u16, buf[2 * i ..][0..2], v, .little);
+        for ([_]?u32{ 8, 10, null }) |bits| {
+            const bytes = try h.encodePixels(a, .{ .pixels = &buf, .width = 2, .height = 1, .format = format }, .{ .bit_depth = bits });
+            defer a.free(bytes);
+            var f = try h.parse(a, bytes);
+            defer f.deinit();
+            var pic = try h.decodePlanes(a, &f, f.primary_id, 64);
+            defer pic.deinit();
+            try t.expectEqual(bits orelse 12, pic.planes.y.depth);
+            var img = try h.decode(a, bytes, .{ .format = format });
+            defer img.deinit();
+            const peak = (@as(u64, 1) << @intCast(bits orelse 12)) - 1;
+            for (0..format.pixelSize()) |i| {
+                const original = std.mem.readInt(u16, buf[2 * i ..][0..2], .little);
+                const code = (original * peak + 32767) / 65535;
+                const expanded = (code * 65535 + peak / 2) / peak;
+                const got = std.mem.readInt(u16, img.pixels[2 * i ..][0..2], .little);
+                try t.expectEqual(expanded, got);
+            }
+        }
+    }
+}
+
+fn allocTest(allocator: std.mem.Allocator) !void {
+    const input = h.Pixels{ .pixels = &.{ 255, 128, 64, 12 }, .width = 1, .height = 1, .format = .rgba8 };
+    const bytes = try h.encodePixels(allocator, input, .{ .chroma = .yuv420 });
+    allocator.free(bytes);
+}
+
+test "packed encoding rejects invalid views and incompatible color signalling" {
+    var input = h.Pixels{ .pixels = &.{ 1, 2, 3 }, .width = 1, .height = 1 };
+    try t.expectError(error.UnsupportedBitDepth, h.encodePixels(a, input, .{ .bit_depth = 16 }));
+    try t.expectError(error.UnsupportedMatrix, h.encodePixels(a, input, .{ .chroma = .yuv422, .color = .{ .matrix = 0 } }));
+    try t.expectError(error.UnsupportedMatrix, h.encodePixels(a, input, .{ .chroma = .yuv444, .color = .{ .matrix = 10 } }));
+    try t.expectError(error.InvalidChromaLocation, h.encodePixels(a, input, .{ .chroma = .yuv420, .color = .{ .chroma_location = 6 } }));
+    input.stride = 2;
+    try t.expectError(error.InvalidStride, h.encodePixels(a, input, .{}));
+    input.stride = std.math.maxInt(usize);
+    input.height = 2;
+    try t.expectError(error.InvalidBufferSize, h.encodePixels(a, input, .{}));
+    input.width = 0;
+    try t.expectError(error.InvalidDimensions, h.encodePixels(a, input, .{}));
+    try t.checkAllAllocationFailures(a, allocTest, .{});
+}

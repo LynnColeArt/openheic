@@ -1,3 +1,8 @@
+const pixels = @import("pixels.zig");
+pub const encodePixels = pixels.encodePixels;
+pub const Pixels = pixels.Pixels;
+pub const Chroma = pixels.Chroma;
+pub const PixelEncodeOptions = pixels.Options;
 const writer = @import("writer.zig");
 pub const encode = writer.encode;
 pub const muxHevc = writer.muxHevc;
@@ -71,6 +76,7 @@ test {
     _ = @import("hevc_test.zig");
     _ = @import("encode_test.zig");
     _ = @import("writer_test.zig");
+    _ = @import("pixels_test.zig");
     _ = @import("image_test.zig");
     _ = @import("depth_test.zig");
 }
