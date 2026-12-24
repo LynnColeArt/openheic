@@ -2,8 +2,8 @@
 const cabac = @import("cabac.zig");
 const Decoder = cabac.Decoder;
 const Contexts = cabac.IntraContexts;
-const Order = enum { diagonal, horizontal, vertical };
-const Point = struct { x: usize, y: usize };
+pub const Order = enum { diagonal, horizontal, vertical };
+pub const Point = struct { x: usize, y: usize };
 
 fn scan(comptime n: usize, comptime order: Order) [n * n]Point {
     var table: [n * n]Point = undefined;
@@ -21,7 +21,7 @@ fn scan(comptime n: usize, comptime order: Order) [n * n]Point {
     return table;
 }
 
-fn orderTable(log: u32, order: Order) []const Point {
+pub fn orderTable(log: u32, order: Order) []const Point {
     inline for (0..4) |l| if (log == l) {
         const n = 1 << l;
         return switch (order) {
@@ -69,7 +69,7 @@ fn coordinate(d: *Decoder, p: u32) !u32 {
     return ((2 + (p & 1)) << bits) + try d.bypassBits(bits);
 }
 
-fn significance(log: u32, chroma: bool, order: Order, neighbors: usize, group: usize, p: Point) usize {
+pub fn significance(log: u32, chroma: bool, order: Order, neighbors: usize, group: usize, p: Point) usize {
     const base: usize = if (chroma) 27 else 0;
     if (log == 2) {
         const local = [_]u8{ 0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8 };
@@ -131,13 +131,17 @@ fn levels(d: *Decoder, c: *Contexts, positions: []const usize, local: []const Po
     return state == 0;
 }
 
-pub fn decode(d: *Decoder, c: *Contexts, log: u32, chroma: bool, mode: u8, hide: bool, out: []i16) !void {
-    @memset(out, 0);
-    const order: Order = switch (mode) {
+pub fn scanOrder(mode: u8) Order {
+    return switch (mode) {
         6...14 => .vertical,
         22...30 => .horizontal,
         else => .diagonal,
     };
+}
+
+pub fn decode(d: *Decoder, c: *Contexts, log: u32, chroma: bool, mode: u8, hide: bool, out: []i16) !void {
+    @memset(out, 0);
+    const order = scanOrder(mode);
     const px = try prefix(d, &c.last_x, log, chroma);
     const py = try prefix(d, &c.last_y, log, chroma);
     const a = try coordinate(d, px);

@@ -76,7 +76,7 @@ fn side(log: u32) u32 {
     return @as(u32, 1) << @intCast(log);
 }
 
-fn candidates(a: u8, b: u8) [3]u8 {
+pub fn candidates(a: u8, b: u8) [3]u8 {
     if (a == b) {
         if (a < 2) return .{ 0, 1, 26 };
         return .{ a, 2 + ((a + 29) & 31), 2 + ((a - 1) & 31) };

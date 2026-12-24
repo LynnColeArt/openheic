@@ -210,3 +210,6 @@ pub const sampleCount = reconstruction.sampleCount;
 pub const Frame = reconstruction.Frame;
 pub const Plane = reconstruction.Plane;
 pub const Picture = reconstruction.Picture;
+
+pub const EncodeOptions = @import("hevc/encode.zig").Options;
+pub const encodeLossless = @import("hevc/encode.zig").encodeLossless;

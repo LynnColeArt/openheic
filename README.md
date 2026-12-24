@@ -1,9 +1,9 @@
 # openheic
 
 A native Zig library for HEIC still images. Decode a primary image to packed
-RGB or RGBA, read native planes, or inspect the HEIF container without
-decoding pixels. Use Zig 0.16.0 and import the `openheic` module. The library
-needs no libc or external dependencies.
+RGB or RGBA, encode planar samples as lossless HEVC, or inspect the HEIF
+container without decoding pixels. Use Zig 0.16.0 and import the `openheic`
+module. The library needs no libc or external dependencies.
 
 ## Decode an image
 
@@ -43,6 +43,50 @@ meet the single-slice intra restrictions below. Color conversion uses
 (the unspecified matrix fallback), BT.709 and BT.2020 non-constant luminance.
 RGB retains the source transfer curve and primaries. Use `source_color` and
 `icc_profile` for downstream color management or HDR tone mapping.
+
+## Encode a lossless HEVC picture
+
+`heic.hevc.encodeLossless` accepts the same `Picture` returned by
+`decodePlanes` and `hevc.decode`. It produces an Annex B elementary stream
+with VPS, SPS, PPS and one IDR slice. The caller owns the bytes.
+
+```zig
+pub fn encodeRamp(allocator: std.mem.Allocator) ![]u8 {
+    var samples: [256]u16 = undefined;
+    for (&samples, 0..) |*v, i| v.* = @intCast(i);
+    return heic.hevc.encodeLossless(allocator, .{
+        .y = .{
+            .samples = &samples,
+            .width = 16,
+            .height = 16,
+            .stride = 16,
+            .depth = 8,
+        },
+        .cb = null,
+        .cr = null,
+    }, .{});
+}
+```
+
+Free the result with `allocator.free(bytes)`. To encode an existing planar
+image, pass `map.planes` and `.{ .full_range = map.source_color.full_range }`.
+Range signalling defaults to full range and never changes sample values.
+
+- Use unsigned, right-aligned samples in `u16` rows. Strides count samples.
+  All planes must have the same depth of 8, 10 or 12 bits. Padding between
+  rows is ignored. The encoder reads the input without modifying it.
+- Omit both chroma planes for monochrome. Otherwise provide matching Cb and
+  Cr planes at full size (4:4:4), half width (4:2:2), or half width and
+  height (4:2:0). Subsampled dimensions must divide evenly.
+- Each visible dimension must be between 1 and 65,528. Edge replication
+  and an SPS conformance window preserve non-block-aligned dimensions.
+- The encoder chooses DC, horizontal or vertical prediction per 8×8 coding
+  unit, then CABAC-codes exact 4×4 residuals with transquant bypass.
+  It signals a Range Extensions still-picture profile. Decoders limited
+  to Main or Main 10 may reject this profile.
+
+The stream contains one picture. HEIF packaging, auxiliary associations,
+depth calibration and color profiles are separate from HEVC encoding.
 
 ## Extract a depth map
 

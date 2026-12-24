@@ -61,6 +61,7 @@ test "reject malformed sizes and brand lists" {
 test {
     _ = @import("container_test.zig");
     _ = @import("hevc_test.zig");
+    _ = @import("encode_test.zig");
     _ = @import("image_test.zig");
     _ = @import("depth_test.zig");
 }

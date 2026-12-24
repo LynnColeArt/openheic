@@ -6,6 +6,17 @@ pub const Context = packed struct {
     state: u6,
     mps: bool,
 
+    pub fn lpsRange(c: Context, range: u16) u16 {
+        return range_lps[c.state][(range >> 6) & 3];
+    }
+
+    pub fn update(c: *Context, rare: bool) void {
+        if (rare) {
+            if (c.state == 0) c.mps = !c.mps;
+            c.state = next_lps[c.state];
+        } else if (c.state < 62) c.state += 1;
+    }
+
     pub fn init(value: u8, slice_qp: i32) Context {
         const slope = 5 * @as(i32, value >> 4) - 45;
         const offset = 8 * @as(i32, value & 15) - 16;
@@ -108,16 +119,15 @@ pub const Decoder = struct {
 
     pub fn decision(d: *Decoder, c: *Context) !bool {
         if (d.ended) return error.EndOfCabac;
-        const lps = range_lps[c.state][(d.range >> 6) & 3];
+        const lps = c.lpsRange(d.range);
         d.range -= lps;
         const mps = c.mps;
         const rare = d.offset >= d.range;
         if (rare) {
             d.offset -= d.range;
             d.range = lps;
-            if (c.state == 0) c.mps = !mps;
-            c.state = next_lps[c.state];
-        } else if (c.state < 62) c.state += 1;
+        }
+        c.update(rare);
         try d.normalize();
         return mps != rare;
     }

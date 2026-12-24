@@ -1,0 +1,398 @@
+//! Single-IDR lossless HEVC. Every 8x8 CU uses transquant bypass and
+//! four 4x4 luma transform units. Reconstructed neighbors equal the input.
+const std = @import("std");
+const cabac = @import("cabac.zig");
+const intra = @import("intra.zig");
+const residual = @import("residual.zig");
+const write = @import("write.zig");
+const Picture = @import("reconstruct.zig").Picture;
+const Plane = @import("predict.zig").Plane;
+const Stream = write.Stream;
+const Arithmetic = write.Arithmetic;
+
+pub const Options = struct {
+    /// VUI signalling only. The encoder never rescales samples.
+    full_range: bool = true,
+};
+
+const Layout = struct {
+    format: u32,
+    width: u32,
+    height: u32,
+    dx: u32,
+    dy: u32,
+};
+
+fn validatePlane(p: Plane, depth: u32) !void {
+    if (p.depth != depth) return error.UnsupportedBitDepth;
+    if (p.stride < p.width or p.samples.len < p.width or p.height - 1 > (p.samples.len - p.width) / p.stride) return error.InvalidPlane;
+    const limit = @as(u16, 1) << @intCast(depth);
+    for (0..p.height) |y| for (p.row(y)) |v| {
+        if (v >= limit) return error.SampleOutOfRange;
+    };
+}
+
+fn layout(pic: Picture) !Layout {
+    const y = pic.y;
+    if (y.width == 0 or y.height == 0 or y.width > 65528 or y.height > 65528) return error.InvalidDimensions;
+    if (y.depth != 8 and y.depth != 10 and y.depth != 12) return error.UnsupportedBitDepth;
+    try validatePlane(y, y.depth);
+    var f: u32 = 0;
+    if (pic.cb) |cb| {
+        const cr = pic.cr orelse return error.InvalidPlane;
+        if (cr.width != cb.width or cr.height != cb.height) return error.InvalidDimensions;
+        if (cb.width == y.width and cb.height == y.height) {
+            f = 3;
+        } else if (y.width % 2 == 0 and cb.width == y.width / 2) {
+            if (cb.height == y.height) {
+                f = 2;
+            } else if (y.height % 2 == 0 and cb.height == y.height / 2) {
+                f = 1;
+            } else return error.InvalidDimensions;
+        } else return error.InvalidDimensions;
+        try validatePlane(cb, y.depth);
+        try validatePlane(cr, y.depth);
+    } else if (pic.cr != null) return error.InvalidPlane;
+    return .{
+        .format = f,
+        .width = @intCast(std.mem.alignForward(usize, y.width, 8)),
+        .height = @intCast(std.mem.alignForward(usize, y.height, 8)),
+        .dx = if (f == 1 or f == 2) 2 else 1,
+        .dy = if (f == 1) 2 else 1,
+    };
+}
+
+// Range extensions, Main 4:4:4 Still Picture or Main 4:4:4 16 Still
+// Picture, level 8.5. Both permit monochrome and subsampled pictures.
+fn profile(s: *Stream, depth: u32) !void {
+    try s.bits(4, 8);
+    try s.bits(1 << 27, 32);
+    const constraints: u16 = if (depth == 8) 0x0e00 else 0;
+    try s.bits(0x9030 | constraints, 16); // progressive, frame only, intra, one picture
+    try s.bits(0, 32);
+    try s.bits(255, 8);
+}
+
+fn ordering(s: *Stream) !void {
+    try s.flag(false);
+    try s.ue(0); // one picture in DPB
+    try s.ue(0); // no reordering
+    try s.ue(0);
+}
+
+fn headers(s: *Stream, y: Plane, l: Layout, opts: Options) !void {
+    try s.start(32);
+    try s.bits(0x0c01ffff, 32); // VPS 0, one layer and temporal sublayer
+    try profile(s, y.depth);
+    try ordering(s);
+    try s.bits(0, 6);
+    try s.ue(0);
+    try s.bits(0, 2); // no timing or extensions
+    try s.alignOne();
+
+    try s.start(33);
+    try s.bits(1, 8);
+    try profile(s, y.depth);
+    try s.ue(0);
+    try s.ue(l.format);
+    if (l.format == 3) try s.flag(false);
+    try s.ue(l.width);
+    try s.ue(l.height);
+    const crop = l.width != y.width or l.height != y.height;
+    try s.flag(crop);
+    if (crop) {
+        try s.ue(0);
+        try s.ue((l.width - @as(u32, @intCast(y.width))) / l.dx);
+        try s.ue(0);
+        try s.ue((l.height - @as(u32, @intCast(y.height))) / l.dy);
+    }
+    try s.ue(y.depth - 8);
+    try s.ue(y.depth - 8);
+    try s.ue(0);
+    try ordering(s);
+    try s.ue(0); // min CB 8
+    try s.ue(1); // CTU 16
+    try s.ue(0); // min TB 4
+    try s.ue(1); // max TB 8
+    try s.ue(1);
+    try s.ue(1); // intra transform hierarchy depth
+    try s.bits(0, 4); // no scaling lists, AMP, SAO or PCM
+    try s.ue(0);
+    try s.bits(0, 3); // long-term references, temporal MVP, smoothing
+    try s.flag(true); // VUI
+    try s.bits(0, 2);
+    try s.flag(true); // video signal type present
+    try s.bits(5, 3);
+    try s.flag(opts.full_range);
+    try s.bits(0, 8); // unspecified color, no timing or restrictions
+    try s.flag(false); // SPS extension
+    try s.alignOne();
+
+    try s.start(34);
+    try s.ue(0);
+    try s.ue(0);
+    try s.bits(0, 7); // no dependent slices, output flags, sign hiding or CABAC init
+    try s.ue(0);
+    try s.ue(0);
+    try s.ue(0); // init_qp_minus26 = 0
+    try s.bits(0, 3); // no constrained prediction, transform skip or CU delta
+    try s.ue(0);
+    try s.ue(0);
+    try s.bits(0, 3); // slice chroma offsets and weighted prediction
+    try s.flag(true); // transquant_bypass_enabled_flag
+    try s.bits(0, 3); // tiles, WPP, loop filter across slices
+    try s.bits(0b101, 3); // deblocking disabled, no overrides
+    try s.bits(0, 2); // scaling lists and list modification
+    try s.ue(0);
+    try s.bits(0, 2);
+    try s.alignOne();
+
+    try s.start(20); // IDR_N_LP
+    try s.bits(0b10, 2);
+    try s.ue(0);
+    try s.ue(2); // I slice
+    try s.ue(0);
+    try s.alignOne();
+}
+
+fn sample(p: Plane, x: usize, y: usize) i32 {
+    return p.row(@min(y, p.height - 1))[@min(x, p.width - 1)];
+}
+
+const Block = struct {
+    diff: [16]i16,
+    cost: u32,
+
+    // Only the adjacent four samples enter DC and axial predictions.
+    // Replicate edges for coded padding and substitute absent references.
+    fn predict(p: Plane, x: usize, y: usize, mode: u8, luma: bool) Block {
+        const mid = @as(i32, 1) << @intCast(p.depth - 1);
+        const corner = if (x == 0 and y == 0) mid else sample(p, x -| 1, y -| 1);
+        var top: [4]i32 = undefined;
+        var left: [4]i32 = undefined;
+        var sum: i32 = 4;
+        for (0..4) |i| {
+            top[i] = if (y == 0) corner else sample(p, x + i, y - 1);
+            left[i] = if (x == 0) corner else sample(p, x - 1, y + i);
+            sum += top[i] + left[i];
+        }
+        const dc = sum >> 3;
+        var block = Block{ .diff = undefined, .cost = 0 };
+        for (0..4) |j| for (0..4) |i| {
+            var pred = switch (mode) {
+                10 => left[j],
+                26 => top[i],
+                else => dc,
+            };
+            if (luma) {
+                if (mode == 10 and j == 0) pred += (top[i] - corner) >> 1;
+                if (mode == 26 and i == 0) pred += (left[j] - corner) >> 1;
+                if (mode == 1 and (i == 0 or j == 0)) {
+                    const a = if (i == 0) left[j] else dc;
+                    const b = if (j == 0) top[i] else dc;
+                    pred = (a + b + 2 * dc + 2) >> 2;
+                }
+                pred = std.math.clamp(pred, 0, 2 * mid - 1);
+            }
+            const v = sample(p, x + i, y + j) - pred;
+            block.diff[j * 4 + i] = @intCast(v);
+            block.cost += @abs(v);
+        };
+        return block;
+    }
+};
+
+fn remainder(a: *Arithmetic, v: u32, rice: u5) !void {
+    const q = v >> rice;
+    if (q < 3) {
+        for (0..q) |_| try a.bypass(true);
+        try a.bypass(false);
+        return a.bypassBits(v, rice);
+    }
+    const tail = v - (@as(u32, 2) << rice);
+    const k: u5 = @intCast(31 - @clz(tail));
+    for (0..3 + k - rice) |_| try a.bypass(true);
+    try a.bypass(false);
+    try a.bypassBits(tail, k);
+}
+
+fn prefix(a: *Arithmetic, ctx: *[18]cabac.Context, chroma: bool, pos: usize) !void {
+    const base: usize = if (chroma) 15 else 0;
+    for (0..3) |i| {
+        try a.decision(&ctx[base + i], pos > i);
+        if (pos == i) break;
+    }
+}
+
+fn coefficients(a: *Arithmetic, c: *cabac.IntraContexts, b: *const Block, mode: u8, chroma: bool) !void {
+    if (b.cost == 0) return;
+    const order = residual.scanOrder(mode);
+    const scan = residual.orderTable(2, order);
+    var levels: [16]i16 = undefined;
+    var n: usize = 0;
+    var j: usize = 16;
+    while (j != 0) {
+        j -= 1;
+        const p = scan[j];
+        const v = b.diff[4 * p.y + p.x];
+        if (n == 0) {
+            if (v == 0) continue;
+            try prefix(a, &c.last_x, chroma, if (order == .vertical) p.y else p.x);
+            try prefix(a, &c.last_y, chroma, if (order == .vertical) p.x else p.y);
+        } else {
+            const idx = residual.significance(2, chroma, order, 0, 0, p);
+            try a.decision(&c.significant[idx], v != 0);
+            if (v == 0) continue;
+        }
+        levels[n] = v;
+        n += 1;
+    }
+    const set: usize = if (chroma) 4 else 0;
+    var state: usize = 1;
+    var first: ?usize = null;
+    for (levels[0..@min(n, 8)], 0..) |v, i| {
+        const large = @abs(v) > 1;
+        try a.decision(&c.greater_one[4 * set + state], large);
+        if (large) {
+            if (first == null) first = i;
+            state = 0;
+        } else if (state != 0 and state < 3) state += 1;
+    }
+    if (first) |i| try a.decision(&c.greater_two[set], @abs(levels[i]) > 2);
+    var signs: u32 = 0;
+    for (levels[0..n]) |v| signs = (signs << 1) | @intFromBool(v < 0);
+    try a.bypassBits(signs, @intCast(n));
+    var rice: u5 = 0;
+    for (levels[0..n], 0..) |v, i| {
+        const magnitude = @abs(v);
+        const base: u32 = if (i >= 8) 1 else if (first == i) 3 else 2;
+        if (magnitude < base) continue;
+        try remainder(a, magnitude - base, rice);
+        if (rice < 4 and magnitude > (@as(u32, 3) << rice)) rice += 1;
+    }
+}
+
+fn modeBits(a: *Arithmetic, c: *cabac.IntraContexts, mode: u8, left: u8, above: u8) !void {
+    const candidates = intra.candidates(left, above);
+    const idx = std.mem.indexOfScalar(u8, &candidates, mode);
+    try a.decision(&c.prev_luma, idx != null);
+    if (idx) |i| {
+        try a.bypass(i != 0);
+        if (i != 0) try a.bypass(i == 2);
+    } else {
+        var rem = mode;
+        for (candidates) |v| rem -= @intFromBool(v < mode);
+        try a.bypassBits(rem, 5);
+    }
+}
+
+const Encoder = struct {
+    a: Arithmetic,
+    c: cabac.IntraContexts,
+    pic: Picture,
+    layout: Layout,
+    left: [2]u8 = undefined,
+    above: [2]u8 = undefined,
+
+    fn unit(e: *Encoder, x: usize, y: usize) !void {
+        const c = &e.c;
+        const a = &e.a;
+        try a.decision(&c.transquant_bypass, true);
+        try a.decision(&c.part_mode, true);
+        // Measure the four luma blocks together. All use the same mode,
+        // but each references its own already reconstructed perimeter.
+        var mode: u8 = 1;
+        var best: u32 = std.math.maxInt(u32);
+        var luma: [4]Block = undefined;
+        for ([_]u8{ 1, 10, 26 }) |m| {
+            var trial: [4]Block = undefined;
+            var score: u32 = 0;
+            for (&trial, 0..) |*b, i| {
+                b.* = Block.predict(e.pic.y, x + 4 * (i % 2), y + 4 * (i / 2), m, true);
+                score += b.cost;
+            }
+            if (score < best) {
+                best = score;
+                mode = m;
+                luma = trial;
+            }
+            if (best == 0) break;
+        }
+        const row = (y / 8) % 2;
+        const col = (x / 8) % 2;
+        try modeBits(a, c, mode, e.left[row], e.above[col]);
+        e.left[row] = mode;
+        e.above[col] = mode;
+        const fmt = e.layout.format;
+        if (fmt != 0) try a.decision(&c.chroma_mode, false); // derived mode
+        try a.decision(&c.split_transform[2], true);
+        // 4:2:2 codes two vertically stacked chroma blocks per plane.
+        // 4:4:4 instead signals child flags under each nonempty parent.
+        const n: usize = switch (fmt) {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            else => 4,
+        };
+        var color: [2][4]Block = undefined;
+        var present = [_]bool{ false, false };
+        if (n != 0) {
+            for ([_]Plane{ e.pic.cb.?, e.pic.cr.? }, 0..) |p, k| {
+                const cols: usize = if (fmt == 3) 2 else 1;
+                for (color[k][0..n], 0..) |*b, i| {
+                    b.* = Block.predict(p, x / e.layout.dx + 4 * (i % cols), y / e.layout.dy + 4 * (i / cols), mode, false);
+                    present[k] = present[k] or b.cost != 0;
+                }
+                if (fmt == 2) {
+                    for (color[k][0..n]) |b| try a.decision(&c.cbf_chroma[0], b.cost != 0);
+                } else try a.decision(&c.cbf_chroma[0], present[k]);
+            }
+        }
+        for (&luma, 0..) |*b, i| {
+            if (fmt == 3) for (0..2) |k| {
+                if (present[k]) try a.decision(&c.cbf_chroma[1], color[k][i].cost != 0);
+            };
+            try a.decision(&c.cbf_luma[0], b.cost != 0);
+            try coefficients(a, c, b, mode, false);
+            if (fmt == 3) {
+                for (0..2) |k| try coefficients(a, c, &color[k][i], mode, true);
+            } else if (i == 3 and n != 0) {
+                for (&color) |*blocks| for (blocks[0..n]) |*ch| try coefficients(a, c, ch, mode, true);
+            }
+        }
+    }
+
+    fn picture(e: *Encoder) !void {
+        var y: usize = 0;
+        while (y < e.layout.height) : (y += 16) {
+            e.left = @splat(1);
+            var x: usize = 0;
+            while (x < e.layout.width) : (x += 16) {
+                // Above-mode prediction does not cross CTU rows.
+                e.above = @splat(1);
+                if (x + 16 <= e.layout.width and y + 16 <= e.layout.height) {
+                    const inc = @as(usize, @intFromBool(x != 0)) + @as(usize, @intFromBool(y != 0));
+                    try e.a.decision(&e.c.split_cu[inc], true);
+                }
+                for (0..4) |i| {
+                    const px = x + 8 * (i % 2);
+                    const py = y + 8 * (i / 2);
+                    if (px < e.layout.width and py < e.layout.height) try e.unit(px, py);
+                }
+                try e.a.terminate(x + 16 >= e.layout.width and y + 16 >= e.layout.height);
+            }
+        }
+    }
+};
+
+/// Encode one planar picture to an owned Annex B VPS/SPS/PPS/IDR stream.
+/// Samples are read only. Free the returned slice with the supplied allocator.
+pub fn encodeLossless(allocator: std.mem.Allocator, pic: Picture, options: Options) ![]u8 {
+    const l = try layout(pic);
+    var s = Stream{ .allocator = allocator };
+    errdefer s.bytes.deinit(allocator);
+    try headers(&s, pic.y, l, options);
+    var e = Encoder{ .a = .{ .stream = &s }, .c = cabac.IntraContexts.init(26), .pic = pic, .layout = l };
+    try e.picture();
+    return s.bytes.toOwnedSlice(allocator);
+}
