@@ -7,6 +7,7 @@ const enc = @import("encode.zig");
 const write = @import("write.zig");
 const intra = @import("intra.zig");
 const predict = @import("predict.zig");
+const simd = @import("simd.zig");
 const transform = @import("transform.zig");
 const Picture = @import("reconstruct.zig").Picture;
 const Contexts = @import("cabac.zig").IntraContexts;
@@ -145,20 +146,31 @@ const Window = struct {
     }
 
     fn compute(w: *Window, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
+        if (n == 4) return w.residualBlock(@min(4, simd.lanes), x, y, n, mode, luma, coeff, coded);
+        return w.residualBlock(simd.lanes, x, y, n, mode, luma, coeff, coded);
+    }
+
+    fn residualBlock(w: *Window, comptime width: usize, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
+        const V = @Vector(width, i32);
         const p = w.rec;
         const sx = w.source_x + x;
         const v = 1 + y % (32 / w.dy);
         predict.reconstruct(p, .{ .left = 0, .top = 0, .right = p.width, .bottom = p.height }, x, v, n, mode, luma, w.dx == 1, false, null);
+        var nonzero: V = @splat(0);
         for (0..n) |j| {
             const src = w.src.row(@min(y + j, w.src.height - 1));
             const pred = p.row(v + j)[x..][0..n];
-            for (pred, 0..) |*sample, i| {
-                const target = src[@min(sx + i, w.src.width - 1)];
-                coeff[n * j + i] = @as(i16, @intCast(target)) - @as(i16, @intCast(sample.*));
-                if (w.qp == null) sample.* = target;
+            var i: usize = 0;
+            while (i < n) : (i += width) {
+                const target = simd.source(width, src, sx + i);
+                const pixels: @Vector(width, u16) = pred[i..][0..width].*;
+                const diff = target - @as(V, @intCast(pixels));
+                nonzero |= diff;
+                coeff[n * j + i ..][0..width].* = @as(@Vector(width, i16), @intCast(diff));
+                if (w.qp == null) pred[i..][0..width].* = @as(@Vector(width, u16), @intCast(target));
             }
         }
-        coded.* = !std.mem.allEqual(i16, coeff, 0);
+        coded.* = @reduce(.Or, nonzero) != 0;
         const q = w.qp orelse return 0;
         if (!coded.*) return 0;
         transform.quantize(coeff, n, q, p.depth, luma);
@@ -169,16 +181,29 @@ const Window = struct {
         if (coded.*) transform.inverse(recon, n, q, p.depth, luma, false, null);
         const peak = (@as(i32, 1) << @intCast(p.depth)) - 1;
         var sse: u64 = 0;
-        for (0..n) |j| for (p.row(v + j)[x..][0..n], 0..) |*sample, i| {
-            const k = n * j + i;
-            const value = @as(i32, sample.*);
-            const decoded = std.math.clamp(value + recon[k], 0, peak);
-            if (sx + i < w.src.width and y + j < w.src.height) {
-                const delta = @as(i32, w.src.row(y + j)[sx + i]) - decoded;
-                sse += @intCast(delta * delta);
+        for (0..n) |j| {
+            const dst = p.row(v + j)[x..][0..n];
+            const visible = if (y + j < w.src.height) w.src.width -| sx else 0;
+            var i: usize = 0;
+            while (i < n) : (i += width) {
+                const pred: @Vector(width, u16) = dst[i..][0..width].*;
+                const delta: @Vector(width, i16) = recon[j * n + i ..][0..width].*;
+                const decoded = simd.clip(width, @as(V, @intCast(pred)) + @as(V, @intCast(delta)), peak);
+                dst[i..][0..width].* = decoded;
+                if (i >= visible) continue;
+                const src = w.src.row(y + j);
+                if (i + width <= visible) {
+                    const diff = simd.source(width, src, sx + i) - @as(V, @intCast(decoded));
+                    // Eight squared 12-bit errors fit in i32. A block can exceed u32.
+                    sse += @intCast(@reduce(.Add, diff * diff));
+                } else {
+                    for (i..visible) |k| {
+                        const diff = @as(i32, src[sx + k]) - dst[k];
+                        sse += @intCast(diff * diff);
+                    }
+                }
             }
-            sample.* = @intCast(decoded);
-        };
+        }
         return sse;
     }
 };
@@ -903,4 +928,40 @@ test "block reuse checks both extended edges and the corner" {
         try std.testing.expectEqual(expected, pixel.*);
         edge.* = 128;
     }
+}
+
+test "vector residuals replicate padding but count only visible reconstruction error" {
+    var src: [35 * 29]u16 = undefined;
+    for (&src, 0..) |*v, i| v.* = @intCast((i * 199 + i * i) % 4096);
+    var rec: [32 * 33]u16 = undefined;
+    var levels: [1024]i16 = undefined;
+    var w = Window{
+        .src = .{ .samples = &src, .width = 31, .height = 29, .stride = 35, .depth = 12 },
+        .rec = .{ .samples = &rec, .width = 32, .height = 33, .stride = 32, .depth = 12 },
+        .dx = 1,
+        .dy = 1,
+        .qp = null,
+    };
+    for ([_]?u32{ null, 50 }) |qp| for ([_]usize{ 0, 28, 32 }) |offset| {
+        w.qp = qp;
+        w.source_x = offset;
+        @memset(&rec, predict.unavailable);
+        var coded: bool = undefined;
+        const sse = w.compute(0, 0, 32, 18, true, &levels, &coded);
+        try std.testing.expect(coded);
+        var expected: u64 = 0;
+        for (0..32) |y| for (0..32) |x| {
+            const value = w.src.row(@min(y, 28))[@min(x + offset, 30)];
+            const decoded = w.rec.row(y + 1)[x];
+            if (qp == null) {
+                try std.testing.expectEqual(value, decoded);
+                try std.testing.expectEqual(@as(i16, @intCast(value)) - 2048, levels[y * 32 + x]);
+            }
+            if (x + offset < 31 and y < 29) {
+                const error_sample = @as(i32, value) - decoded;
+                expected += @intCast(error_sample * error_sample);
+            }
+        };
+        try std.testing.expectEqual(expected, sse);
+    };
 }

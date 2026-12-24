@@ -382,7 +382,14 @@ its neighbors. The rolling buffer holds up to 17 rows per plane in fast
 search and 33 in full search. Deblocking is enabled for lossy output.
 The stream contains one picture. Use `heic.encode` above for a complete file.
 
-### Integer transform acceleration
+### SIMD acceleration
+
+Planar, DC and all 33 angular predictors use integer vectors. The decoder
+adds residuals in signed 32-bit lanes before clipping to the sample range.
+The fast encoder uses vector absolute differences to rank its modes.
+Full search computes residuals and sums squared errors in batches, with a
+64-bit total per block. Replicated edge samples participate in prediction
+and transform coding. Only visible samples count toward distortion.
 
 The encoder and decoder use Zig SIMD vectors for the forward and inverse
 4×4 sine transform and the 4×4 through 32×32 cosine transforms. The build

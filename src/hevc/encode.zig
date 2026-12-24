@@ -1,5 +1,6 @@
 //! Single-IDR HEVC with fixed or adaptive coding and transform trees.
 //! Lossless uses transquant bypass. Lossy prediction uses decoded neighbors.
+const simd = @import("simd.zig");
 const transform = @import("transform.zig");
 const std = @import("std");
 const cabac = @import("cabac.zig");
@@ -249,46 +250,49 @@ const Block = struct {
         const corner = if (x == 0 and y == 0) mid else reference(p, history, x -| 1, y -| 1);
         var top: [4]i32 = undefined;
         var left: [4]i32 = undefined;
-        var sum: i32 = 4;
+        const V = @Vector(4, i32);
         for (0..4) |i| {
             top[i] = if (y == 0) corner else reference(p, history, x + i, y - 1);
             left[i] = if (x == 0) corner else reference(p, history, x - 1, y + i);
-            sum += top[i] + left[i];
         }
-        const dc = sum >> 3;
+        const above: V = top;
+        const dc = (@reduce(.Add, above + @as(V, left)) + 4) >> 3;
         var block = Block{ .diff = undefined, .cost = 0 };
-        for (0..4) |j| for (0..4) |i| {
-            var pred = switch (mode) {
-                10 => left[j],
-                26 => top[i],
-                else => dc,
+        var prediction: [4]V = undefined;
+        for (0..4) |j| {
+            var pred: V = switch (mode) {
+                10 => @splat(left[j]),
+                26 => above,
+                else => @splat(dc),
             };
             if (luma) {
-                if (mode == 10 and j == 0) pred += (top[i] - corner) >> 1;
-                if (mode == 26 and i == 0) pred += (left[j] - corner) >> 1;
-                if (mode == 1 and (i == 0 or j == 0)) {
-                    const a = if (i == 0) left[j] else dc;
-                    const b = if (j == 0) top[i] else dc;
-                    pred = (a + b + 2 * dc + 2) >> 2;
+                if (mode == 10 and j == 0) pred += (above - @as(V, @splat(corner))) >> @splat(1);
+                if (mode == 26) pred[0] += (left[j] - corner) >> 1;
+                if (mode == 1) {
+                    if (j == 0) pred = (above + @as(V, @splat(3 * dc + 2))) >> @splat(2);
+                    pred[0] = (left[j] + (if (j == 0) top[0] else dc) + 2 * dc + 2) >> 2;
                 }
-                pred = std.math.clamp(pred, 0, 2 * mid - 1);
+                pred = @min(@as(V, @splat(2 * mid - 1)), @max(@as(V, @splat(0)), pred));
             }
-            const v = sample(p, x + i, y + j) - pred;
-            block.diff[j * 4 + i] = @intCast(v);
-            block.cost += @abs(v);
-        };
+            prediction[j] = pred;
+            const diff = simd.source(4, p.row(@min(y + j, p.height - 1)), x) - pred;
+            block.diff[j * 4 ..][0..4].* = @as(@Vector(4, i16), @intCast(diff));
+            block.cost += @reduce(.Add, @abs(diff));
+        }
         if (history) |h| {
-            const residuals = block.diff;
             transform.quantize4(&block.diff, h.qp, p.depth, luma);
             var decoded = block.diff;
             block.cost = 0;
-            for (decoded) |level| block.cost += @abs(level);
+            for (0..4) |j| {
+                const levels: @Vector(4, i16) = decoded[j * 4 ..][0..4].*;
+                block.cost += @reduce(.Add, @abs(@as(V, @intCast(levels))));
+            }
             if (block.cost != 0) transform.inverse(&decoded, 4, h.qp, p.depth, luma, false, null);
-            for (0..4) |j| for (0..4) |i| {
-                const k = 4 * j + i;
-                const pred = sample(p, x + i, y + j) - residuals[k];
-                h.at(x + i, y + j).* = @intCast(std.math.clamp(pred + decoded[k], 0, 2 * mid - 1));
-            };
+            for (0..4) |j| {
+                const delta: @Vector(4, i16) = decoded[j * 4 ..][0..4].*;
+                const off = ((y + j) % 17) * h.stride + x;
+                h.data[off..][0..4].* = simd.clip(4, prediction[j] + @as(V, @intCast(delta)), 2 * mid - 1);
+            }
         }
         return block;
     }

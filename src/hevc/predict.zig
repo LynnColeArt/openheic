@@ -1,4 +1,5 @@
 //! Reference substitution, smoothing and intra sample generation (H.265 §8.4.4).
+const simd = @import("simd.zig");
 const std = @import("std");
 pub const unavailable = 0xffff;
 
@@ -70,31 +71,47 @@ const References = struct {
     }
 };
 
-fn planar(r: *const References, n: usize, out: []i32) void {
-    const size: i32 = @intCast(n);
-    for (0..n) |y| for (0..n) |x| {
-        const i: i32 = @intCast(x + 1);
-        const j: i32 = @intCast(y + 1);
-        const hor = (size - i) * r.left[y + 1] + i * r.top[n + 1];
-        const ver = (size - j) * r.top[x + 1] + j * r.left[n + 1];
-        out[y * n + x] = (hor + ver + size) >> @intCast(@ctz(n) + 1);
-    };
-}
-
-fn dc(r: *const References, n: usize, luma: bool, out: []i32) void {
-    var sum: i32 = @intCast(n);
-    for (1..n + 1) |i| sum += r.top[i] + r.left[i];
-    const avg = sum >> @intCast(@ctz(n) + 1);
-    @memset(out, avg);
-    if (!luma or n == 32) return;
-    out[0] = (r.left[1] + 2 * avg + r.top[1] + 2) >> 2;
-    for (1..n) |i| {
-        out[i] = (r.top[i + 1] + 3 * avg + 2) >> 2;
-        out[i * n] = (r.left[i + 1] + 3 * avg + 2) >> 2;
+fn planar(comptime width: usize, r: *const References, n: usize, out: []i32) void {
+    const V = @Vector(width, i32);
+    const size: V = @splat(@intCast(n));
+    const shift: @Vector(width, u5) = @splat(@intCast(@ctz(n) + 1));
+    var x: usize = 0;
+    while (x < n) : (x += width) {
+        const i = std.simd.iota(i32, width) + @as(V, @splat(@intCast(x + 1)));
+        const top: V = r.top[x + 1 ..][0..width].*;
+        const right = i * @as(V, @splat(r.top[n + 1]));
+        const slope = @as(V, @splat(r.left[n + 1])) - top;
+        var vertical = top * size + size;
+        for (0..n) |y| {
+            vertical += slope;
+            const horizontal = (size - i) * @as(V, @splat(r.left[y + 1])) + right;
+            out[y * n + x ..][0..width].* = (horizontal + vertical) >> shift;
+        }
     }
 }
 
-fn angular(r: *const References, n: usize, mode: i32, luma: bool, max: i32, out: []i32) void {
+fn dc(comptime width: usize, r: *const References, n: usize, luma: bool, out: []i32) void {
+    const V = @Vector(width, i32);
+    var sums: V = @splat(0);
+    var x: usize = 0;
+    while (x < n) : (x += width) {
+        const top: V = r.top[x + 1 ..][0..width].*;
+        const left: V = r.left[x + 1 ..][0..width].*;
+        sums += top + left;
+    }
+    const avg = (@as(i32, @intCast(n)) + @reduce(.Add, sums)) >> @intCast(@ctz(n) + 1);
+    @memset(out, avg);
+    if (!luma or n == 32) return;
+    x = 0;
+    while (x < n) : (x += width) {
+        const top: V = r.top[x + 1 ..][0..width].*;
+        out[x..][0..width].* = (top + @as(V, @splat(3 * avg + 2))) >> @splat(2);
+    }
+    out[0] = (r.left[1] + 2 * avg + r.top[1] + 2) >> 2;
+    for (1..n) |i| out[i * n] = (r.left[i + 1] + 3 * avg + 2) >> 2;
+}
+
+fn angular(comptime width: usize, r: *const References, n: usize, mode: i32, luma: bool, max: i32, out: []i32) void {
     const vertical = mode >= 18;
     const main = if (vertical) &r.top else &r.left;
     const other = if (vertical) &r.left else &r.top;
@@ -112,38 +129,64 @@ fn angular(r: *const References, n: usize, mode: i32, luma: bool, max: i32, out:
             refs[32 - i] = other[@intCast(pos)];
         }
     }
-    for (0..n) |v| {
-        const delta = @as(i32, @intCast(v + 1)) * angle;
-        const start: usize = @intCast(33 + (delta >> 5));
-        const frac = delta & 31;
-        for (0..n) |u| {
-            const a = refs[start + u];
-            const sample = if (frac == 0) a else ((32 - frac) * a + frac * refs[start + u + 1] + 16) >> 5;
-            out[if (vertical) v * n + u else u * n + v] = sample;
-        }
-        if (luma and n < 32 and angle == 0) {
-            out[if (vertical) v * n else v] = std.math.clamp(main[1] + ((other[v + 1] - other[0]) >> 1), 0, max);
+    // Interpolate along the main edge. Transposing horizontal tiles
+    // keeps both reference reads and prediction writes contiguous.
+    const V = @Vector(width, i32);
+    var v: usize = 0;
+    while (v < n) : (v += width) {
+        var u: usize = 0;
+        while (u < n) : (u += width) {
+            var tile: [width]V = undefined;
+            inline for (0..width) |j| {
+                const delta = @as(i32, @intCast(v + j + 1)) * angle;
+                const start: usize = @as(usize, @intCast(33 + (delta >> 5))) + u;
+                const frac = delta & 31;
+                const a: V = refs[start..][0..width].*;
+                // An integer projection can end at the last reference.
+                if (frac == 0) {
+                    tile[j] = a;
+                } else {
+                    const b: V = refs[start + 1 ..][0..width].*;
+                    tile[j] = a + (((b - a) * @as(V, @splat(frac)) + @as(V, @splat(16))) >> @splat(5));
+                }
+            }
+            if (!vertical) simd.transpose(i32, width, &tile);
+            const start = if (vertical) v * n + u else u * n + v;
+            inline for (0..width) |j| out[start + j * n ..][0..width].* = tile[j];
         }
     }
+    if (luma and n < 32 and angle == 0) for (0..n) |i| {
+        out[if (vertical) i * n else i] = std.math.clamp(main[1] + ((other[i + 1] - other[0]) >> 1), 0, max);
+    };
 }
 
 pub fn reconstruct(p: Plane, t: Tile, x: usize, y: usize, n: usize, mode: u8, luma: bool, filter: bool, strong: bool, residual: ?[]const i16) void {
     var refs = References.gather(p, t, x, y, n);
     if (filter) refs.smooth(n, mode, strong and luma, p.depth);
+    if (n == 4) return render(@min(4, simd.lanes), p, x, y, n, mode, luma, &refs, residual);
+    render(simd.lanes, p, x, y, n, mode, luma, &refs, residual);
+}
+
+fn render(comptime width: usize, p: Plane, x: usize, y: usize, n: usize, mode: u8, luma: bool, refs: *const References, residual: ?[]const i16) void {
     const max = (@as(i32, 1) << @intCast(p.depth)) - 1;
     var buf: [1024]i32 = undefined;
     const out = buf[0 .. n * n];
     switch (mode) {
-        0 => planar(&refs, n, out),
-        1 => dc(&refs, n, luma, out),
-        else => angular(&refs, n, mode, luma, max, out),
+        0 => planar(width, refs, n, out),
+        1 => dc(width, refs, n, luma, out),
+        else => angular(width, refs, n, mode, luma, max, out),
     }
     for (0..n) |j| {
         const dst = p.row(y + j)[x..][0..n];
-        for (dst, 0..) |*sample, i| {
+        var i: usize = 0;
+        while (i < n) : (i += width) {
             const k = j * n + i;
-            const diff = if (residual) |v| v[k] else 0;
-            sample.* = @intCast(std.math.clamp(out[k] + diff, 0, max));
+            var values: @Vector(width, i32) = out[k..][0..width].*;
+            if (residual) |diff| {
+                const delta: @Vector(width, i16) = diff[k..][0..width].*;
+                values += @as(@Vector(width, i32), @intCast(delta));
+            }
+            dst[i..][0..width].* = simd.clip(width, values, max);
         }
     }
 }
@@ -163,4 +206,32 @@ test "all prediction modes preserve a constant boundary and clip both residual s
             try std.testing.expectEqual(want, p.row(y + 32)[x + 32]);
         };
     };
+}
+
+test "vector prediction and clipped addition match single lanes on strided planes" {
+    var rng = std.Random.DefaultPrng.init(0x8404);
+    var src: [97 * 96]u16 = undefined;
+    var reference: [97 * 96]u16 = undefined;
+    var residual: [1024]i16 = undefined;
+    const tile = Tile{ .left = 0, .top = 0, .right = 96, .bottom = 96 };
+    for (8..13) |depth| {
+        const mask = (@as(u16, 1) << @intCast(depth)) - 1;
+        for (&src, 0..) |*v, i| v.* = if (i % 19 == 0) unavailable else rng.random().int(u16) & mask;
+        reference = src;
+        const p = Plane{ .samples = &src, .width = 96, .height = 96, .stride = 97, .depth = @intCast(depth) };
+        var q = p;
+        q.samples = &reference;
+        for ([_]usize{ 4, 8, 16, 32 }) |n| for (0..35) |m| {
+            const mode: u8 = @intCast(m);
+            for (&residual, 0..) |*v, i| v.* = if (i % 3 == 0) rng.random().int(i16) else rng.random().int(i8);
+            for ([_]bool{ false, true }) |luma| {
+                var refs = References.gather(q, tile, 29, 31, n);
+                if (luma) refs.smooth(n, mode, true, p.depth);
+                const diff: ?[]const i16 = if (luma) residual[0 .. n * n] else null;
+                render(1, q, 29, 31, n, mode, luma, &refs, diff);
+                reconstruct(p, tile, 29, 31, n, mode, luma, luma, true, diff);
+                for (31..31 + n) |y| try std.testing.expectEqualSlices(u16, q.row(y), p.row(y));
+            }
+        };
+    }
 }

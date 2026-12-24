@@ -48,7 +48,8 @@ const dst = [4][4]i16{
 };
 
 const Direction = enum { forward, inverse };
-const lanes = @min(8, std.simd.suggestVectorLength(i32) orelse 1);
+const simd = @import("simd.zig");
+const lanes = simd.lanes;
 
 // Operate on parallel lines of a block. Even frequencies use the
 // half-size DCT of symmetric sums, odd frequencies use differences.
@@ -90,31 +91,6 @@ fn butterfly(comptime n: usize, comptime dir: Direction, comptime V: type, src: 
     }
 }
 
-// Transpose a small tile by exchanging one index bit at each stage.
-fn transpose(comptime width: usize, tile: *[width]@Vector(width, i16)) void {
-    inline for (0..@ctz(width)) |stage| {
-        const bit = 1 << stage;
-        const lo, const hi = comptime masks: {
-            var a: [width]i32 = undefined;
-            var b: [width]i32 = undefined;
-            for (0..width) |j| {
-                const base: i32 = @intCast(j & ~@as(usize, bit));
-                a[j] = if (j & bit == 0) base else ~base;
-                b[j] = if (j & bit == 0) base + bit else ~(base + bit);
-            }
-            break :masks .{ a, b };
-        };
-        inline for (0..width) |i| {
-            if (i & bit == 0) {
-                const a = tile[i];
-                const b = tile[i + bit];
-                tile[i] = @shuffle(i16, a, b, lo);
-                tile[i + bit] = @shuffle(i16, a, b, hi);
-            }
-        }
-    }
-}
-
 fn transformPass(comptime n: usize, comptime dir: Direction, src: []const i16, out: []i16, sine: bool, shift: u5) void {
     if (lanes < 4) return switch (dir) {
         .forward => scalarForward(n, src, out, sine, shift),
@@ -137,7 +113,7 @@ fn transformPass(comptime n: usize, comptime dir: Direction, src: []const i16, o
                 const index = if (dir == .forward) (first + i) * n + offset else (offset + i) * n + first;
                 tile[i] = src[index..][0..width].*;
             }
-            if (dir == .forward) transpose(width, &tile);
+            if (dir == .forward) simd.transpose(i16, width, &tile);
             inline for (0..width) |i| input[offset + i] = @intCast(tile[i]);
         }
         if (n == 4 and sine) {
@@ -154,7 +130,7 @@ fn transformPass(comptime n: usize, comptime dir: Direction, src: []const i16, o
                 const value = (output[offset + i] + round) >> @as(@Vector(width, u5), @splat(shift));
                 tile[i] = @intCast(@min(@as(V, @splat(32767)), @max(@as(V, @splat(-32768)), value)));
             }
-            if (dir == .inverse) transpose(width, &tile);
+            if (dir == .inverse) simd.transpose(i16, width, &tile);
             inline for (0..width) |i| {
                 const index = if (dir == .forward) (offset + i) * n + first else (first + i) * n + offset;
                 out[index..][0..width].* = tile[i];
