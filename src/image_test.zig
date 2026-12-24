@@ -80,3 +80,87 @@ fn decodeGrid(a: std.mem.Allocator) !void {
 test "release all decoded tiles and auxiliary storage on allocation failure" {
     try t.checkAllAllocationFailures(t.allocator, decodeGrid, .{});
 }
+
+test "parallel grids preserve transformed RGB, cross-tile chroma and fragmented samples" {
+    var file = try h.parse(t.allocator, grid);
+    defer file.deinit();
+    for (std.meta.tags(h.PixelFormat)) |format| for (std.meta.tags(h.Upsampling)) |method| {
+        var opts = h.DecodeOptions{ .threads = 1, .format = format, .upsampling = method };
+        var serial = try h.decodeItem(t.allocator, &file, file.primary_id, opts);
+        defer serial.deinit();
+        for ([_]u8{ 2, 3, 255 }) |threads| {
+            opts.threads = threads;
+            var parallel = try h.decodeItem(t.allocator, &file, file.primary_id, opts);
+            defer parallel.deinit();
+            try t.expectEqualSlices(u8, serial.pixels, parallel.pixels);
+        }
+    };
+}
+
+test "grid workers preserve the first error and fall back with bounded scratch" {
+    var file = try h.parse(t.allocator, grid);
+    defer file.deinit();
+    const id = file.primary_id;
+    var serial = try h.decodePlanesWithOptions(t.allocator, &file, id, .{ .threads = 1 });
+    defer serial.deinit();
+    // Enough for serial tiles and the canvas, too little for a worker pool.
+    var bytes: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&bytes);
+    var bounded = try h.decodePlanesWithOptions(fixed.allocator(), &file, id, .{ .threads = 4 });
+    defer bounded.deinit();
+    try t.expectEqualSlices(u16, serial.storage, bounded.storage);
+
+    const g = &file.index.getPtr(id).?.grid.?;
+    var ids: [4]u32 = g.tiles[0..4].*;
+    g.tiles = &ids;
+    ids[1] = 6; // monochrome tile in a color grid
+    ids[2] = 0; // missing item
+    for ([_]u8{ 1, 2, 4 }) |threads| {
+        try t.expectError(error.InconsistentTiles, h.decodePlanesWithOptions(t.allocator, &file, id, .{ .threads = threads }));
+    }
+    std.mem.swap(u32, &ids[1], &ids[2]);
+    try t.expectError(error.UnknownItem, h.decodePlanesWithOptions(t.allocator, &file, id, .{ .threads = 4 }));
+}
+
+test "parallel clipped RGBA and native grids match serial output across chroma layouts" {
+    const w = 69;
+    const height = 51;
+    var input: [w * height * 4]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(324);
+    rng.random().bytes(&input);
+    var depth: [31 * 19]u16 = undefined;
+    for (&depth) |*v| v.* = rng.random().int(u10);
+    for (std.meta.tags(h.Chroma)) |chroma| {
+        const bytes = try h.encodePixels(t.allocator, .{ .pixels = &input, .width = w, .height = height, .format = .rgba8 }, .{
+            .chroma = chroma,
+            .bit_depth = 12,
+            .compression = .{ .qp = 26 },
+            .depth = .{
+                .plane = .{ .samples = &depth, .width = 31, .height = 19, .stride = 31, .depth = 10 },
+                .tile_size = .{ .width = 8, .height = 8 },
+            },
+            .tile_size = .{ .width = 16, .height = 16 },
+        });
+        defer t.allocator.free(bytes);
+        var file = try h.parse(t.allocator, bytes);
+        defer file.deinit();
+        const id = file.primary_id;
+        const alpha = (try h.alphaItem(&file, id)).?;
+        try t.expect(alpha.grid.?.tiles.len > 8);
+        const map = (try h.depthItem(&file, id)).?;
+        try t.expect(map.grid.?.tiles.len > 8);
+        for ([_]u32{ id, alpha.id, map.id }) |item| {
+            var serial = try h.decodePlanesWithOptions(t.allocator, &file, item, .{ .threads = 1 });
+            defer serial.deinit();
+            var parallel = try h.decodePlanesWithOptions(t.allocator, &file, item, .{ .threads = 8 });
+            defer parallel.deinit();
+            try t.expectEqualSlices(u16, serial.storage, parallel.storage);
+            try t.expectEqualDeep(serial.source_color, parallel.source_color);
+        }
+        var serial = try h.decode(t.allocator, bytes, .{ .threads = 1, .format = .rgba16le });
+        defer serial.deinit();
+        var parallel = try h.decode(t.allocator, bytes, .{ .threads = 4, .format = .rgba16le });
+        defer parallel.deinit();
+        try t.expectEqualSlices(u8, serial.pixels, parallel.pixels);
+    }
+}

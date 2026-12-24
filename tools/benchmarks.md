@@ -13,14 +13,14 @@ and a photograph at least 512 pixels on each side for the crop runs.
 zig build-exe -OReleaseFast --dep openheic -Mroot=tools/benchmark.zig \
   -Mopenheic=src/root.zig -femit-bin=./bench
 ./bench src/fixtures/grid.heic rgb 3
-./bench photo.heic decode 7
+for threads in 1 2 4 8 0; do ./bench photo.heic decode 7 0 "$threads"; done
 ./bench photo.heic fast 5
 for mode in rgb lossless fast; do ./bench photo.heic "$mode" 7 512; done
 for threads in 1 2 4 6 0; do ./bench photo.heic full 5 512 "$threads"; done
 ```
 
 Arguments after the mode select an odd run count (default 5), center crop
-side (0 for the entire image), and full-search thread count including the
+side (0 for the entire image), and grid decode or full-search thread count including the
 caller (0 for automatic). Decode-only mode uses the original primary image.
 Each encode case takes a strided RGB8 view of an already decoded image
 and then benchmarks decoding the new file separately.
@@ -116,7 +116,7 @@ uninstrumented build.
    40.5% of pug decode samples. The decoder currently reads bypass groups
    one bit at a time. Test a buffered implementation against truncated
    streams as well as valid ones. [Grid assembly](../src/assemble.zig)
-   decodes tiles serially. A bounded tile worker pool could overlap
+   decoded tiles serially in this baseline. A bounded tile worker pool could overlap
    independent decodes while retaining deterministic placement and memory
    limits. Measure the memory cost first. Runtime copies and fills accounted
    for about 15% of decode samples across the entire pipeline.
@@ -154,3 +154,24 @@ and host load differ from the earlier benchmark.
 | pug 192×192 | Full, one thread | 1045.84 | 838.58 | 1.25× |
 | example 768×768 | Fast | 28.21 | 26.43 | 1.07× |
 | example 768×768 | Lossless RGB | 68.61 | 55.35 | 1.24× |
+
+## Parallel grid decoding
+
+ReleaseFast wall times cover the entire RGB8 decode, including grid assembly,
+chroma interpolation and packing. Every measured buffer matched the serial
+decoder at `b74b35a` byte for byte. Each pass used seven calls per setting
+on the 48-tile pug image and three on the 768-tile 200MP image. Pass 1
+preceded a cleanup of grid job initialization. Pass 2 used the final build
+under higher concurrent host load. Compare medians within a pass.
+
+| Image | Pass | 1 thread | 2 threads | 4 threads | 8 threads | Automatic | Serial / automatic |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pug | 1 | 317 ms | 217 ms | 155 ms | 125 ms | 114 ms | 2.78× |
+| pug | 2 | 513 ms | 294 ms | 216 ms | 179 ms | 180 ms | 2.85× |
+| 200MP | 1 | 5,003 ms | — | — | — | 3,420 ms | 1.46× |
+| 200MP | 2 | 6,065 ms | — | — | — | 3,629 ms | 1.67× |
+
+Automatic mode targeted eight threads on this machine. Work is distributed
+by tile. The first tile, final color conversion and display transforms are
+serial. The scratch pool is capped at 32 MiB and is released before packed
+output allocation.

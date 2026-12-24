@@ -33,8 +33,37 @@ use `heic.decodeItem(allocator, &file, id, options)`.
   Choose `.nearest` for sample replication.
 - `apply_transforms` defaults to true. Integer-aligned clean apertures,
   rotations and mirrors are applied in property order.
+- `threads` limits grid decoding threads including the caller. The default
+  `0` selects automatically, `1` forces serial decoding and larger values
+  request up to eight threads. Standalone HEVC items always decode serially.
 - `max_pixels` defaults to 256,000,000 per coded picture and assembled grid.
   Use a bounded allocator for a total memory budget.
+
+### Grid decoding
+
+The caller decodes the first tile to establish the canvas layout. With at
+least two tiles left, workers take the next available tile and write to
+disjoint regions of the native planes. Color conversion and display
+transforms run after assembly. The same thread limit applies to alpha.
+Automatic mode keeps grids below 65,536 output pixels serial.
+
+Only the caller uses your allocator. The pool reserves at most 32 MiB
+of temporary tile storage in addition to the canvas and worker stacks.
+If memory or threads are scarce, the decoder reduces parallelism or
+continues serially. A failed tile is retried in grid order after the
+workers join, preserving the first error and allowing tiles that need
+more scratch space. Single-threaded builds use the serial path.
+
+`decodePlanes` uses automatic scheduling. To set a limit for native
+samples, including auxiliary depth grids, use the options variant.
+
+```zig
+var planes = try heic.decodePlanesWithOptions(allocator, &file, item.id, .{
+    .threads = 4,
+    .max_pixels = 16_000_000,
+});
+defer planes.deinit();
+```
 
 The decoder supports standalone `hvc1` items and one level of uniform
 `hvc1` tiles without tile-level display transforms. Each coded picture must

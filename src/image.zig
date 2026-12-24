@@ -6,6 +6,8 @@ const assemble = @import("assemble.zig").assemble;
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
+    /// Grid threads including the caller. Zero selects automatically, one is serial.
+    threads: u8 = 0,
     format: color.Format = .rgb8,
     upsampling: color.Upsampling = .bilinear,
     apply_transforms: bool = true,
@@ -131,7 +133,7 @@ fn put(dst: []u8, v: u16, wide: bool) void {
 
 pub fn decodeItem(a: Allocator, file: *const heif.Container, id: u32, options: Options) !Image {
     const item = file.item(id) orelse return error.UnknownItem;
-    const native = try assemble(a, file, item, options.max_pixels);
+    const native = try assemble(a, file, item, options.max_pixels, options.threads);
     defer a.free(native.storage);
     const pic = &native.picture;
     const view = try View.init(item, pic.y.width, pic.y.height, options.apply_transforms);
@@ -139,7 +141,7 @@ pub fn decodeItem(a: Allocator, file: *const heif.Container, id: u32, options: O
     const wide = format.wide();
     const converter = try color.Converter.init(pic.*, native.format, native.color, options.upsampling, wide);
     const aux = if (format.alpha()) try auxiliary(file, id, .alpha) else null;
-    const alpha = if (aux) |child| try assemble(a, file, child, options.max_pixels) else null;
+    const alpha = if (aux) |child| try assemble(a, file, child, options.max_pixels, options.threads) else null;
     defer if (alpha) |mask| a.free(mask.storage);
     var alpha_view: View = undefined;
     if (alpha) |mask| {
@@ -226,7 +228,16 @@ pub const PlanarImage = struct {
 
 /// Native samples in item coordinates before HEIF display transforms.
 pub fn decodePlanes(a: Allocator, file: *const heif.Container, id: u32, max_pixels: u64) !PlanarImage {
+    return decodePlanesWithOptions(a, file, id, .{ .max_pixels = max_pixels });
+}
+
+pub const PlaneDecodeOptions = struct {
+    max_pixels: u64 = 256_000_000,
+    threads: u8 = 0,
+};
+
+pub fn decodePlanesWithOptions(a: Allocator, file: *const heif.Container, id: u32, options: PlaneDecodeOptions) !PlanarImage {
     const item = file.item(id) orelse return error.UnknownItem;
-    const native = try assemble(a, file, item, max_pixels);
+    const native = try assemble(a, file, item, options.max_pixels, options.threads);
     return .{ .allocator = a, .storage = native.storage, .planes = native.picture, .source_color = native.color, .chroma_format = native.format };
 }

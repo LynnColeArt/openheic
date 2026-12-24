@@ -12,8 +12,8 @@ fn report(label: []const u8, times: []u64, w: usize, h: usize, size: usize) void
     std.debug.print("{s} {d}x{d} {d} bytes median {d:.3} ms {d:.2} MP/s samples_ns {any}\n", .{ label, w, h, size, ns / 1e6, pixels * 1e3 / ns, times });
 }
 
-fn decode(io: std.Io, bytes: []const u8, times: []u64, input: ?heic.Pixels, exact: bool) !void {
-    var reference = try heic.decode(a, bytes, .{});
+fn decode(io: std.Io, bytes: []const u8, times: []u64, input: ?heic.Pixels, exact: bool, threads: u8) !void {
+    var reference = try heic.decode(a, bytes, .{ .threads = threads });
     defer reference.deinit();
     if (input) |src| {
         if (reference.width != src.width or reference.height != src.height) return error.WrongDimensions;
@@ -23,7 +23,7 @@ fn decode(io: std.Io, bytes: []const u8, times: []u64, input: ?heic.Pixels, exac
     }
     for (times) |*ns| {
         const start = clock.now(io);
-        var image = try heic.decode(a, bytes, .{});
+        var image = try heic.decode(a, bytes, .{ .threads = threads });
         ns.* = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
         defer image.deinit();
         if (!std.mem.eql(u8, reference.pixels, image.pixels)) return error.DecodeMismatch;
@@ -41,12 +41,12 @@ pub fn main(init: std.process.Init) !void {
     const runs = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 5;
     const crop = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 0;
     const threads = if (args.len > 5) try std.fmt.parseInt(u8, args[5], 10) else 0;
-    if (runs % 2 == 0 or (mode == .decode and crop != 0) or (mode != .full and threads != 0)) return error.InvalidArguments;
+    if (runs % 2 == 0 or (mode == .decode and crop != 0) or (mode != .full and mode != .decode and threads != 0)) return error.InvalidArguments;
     const times = try a.alloc(u64, runs);
     defer a.free(times);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], a, .unlimited);
     defer a.free(bytes);
-    if (mode == .decode) return decode(init.io, bytes, times, null, false);
+    if (mode == .decode) return decode(init.io, bytes, times, null, false, threads);
 
     var src = try heic.decode(a, bytes, .{});
     defer src.deinit();
@@ -71,5 +71,5 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.eql(u8, reference, encoded)) return error.EncodeMismatch;
     }
     report(@tagName(mode), times, w, h, reference.len);
-    try decode(init.io, reference, times, input, mode == .rgb);
+    try decode(init.io, reference, times, input, mode == .rgb, 0);
 }

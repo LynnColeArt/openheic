@@ -1,5 +1,6 @@
 //! Resolve HEIF items into native samples. Grid clipping precedes chroma
 //! interpolation so filter taps can cross HEVC picture boundaries.
+const builtin = @import("builtin");
 const std = @import("std");
 const heif = @import("heif.zig");
 const hevc = @import("hevc.zig");
@@ -156,36 +157,119 @@ fn paste(dst: hevc.Plane, src: hevc.Plane, x: usize, y: usize) !void {
         @memcpy(dst.row(y + j)[x..][0..width], src.row(j)[0..width]);
 }
 
-pub fn assemble(a: Allocator, file: *const heif.Container, item: *const heif.Item, limit: u64) !Native {
+// The first tile fixes the layout. Once validated, each remaining index
+// owns disjoint rectangles in all planes, including the clipped last row
+// and column. Metadata stays read-only until every worker has joined.
+const GridJob = struct {
+    file: *const heif.Container,
+    grid: heif.Grid,
+    dest: Native,
+    samples: usize,
+    limit: u64,
+    tw: usize,
+    th: usize,
+    dx: usize,
+    dy: usize,
+    next: std.atomic.Value(usize) = .init(1),
+    stop: std.atomic.Value(usize),
+
+    fn init(a: Allocator, file: *const heif.Container, g: heif.Grid, limit: u64) !GridJob {
+        const child = file.item(g.tiles[0]) orelse return error.UnknownItem;
+        const first = try coded(a, child, limit, true);
+        defer a.free(first.storage);
+        const dx: usize = if (first.format == 1 or first.format == 2) 2 else 1;
+        const dy: usize = if (first.format == 1) 2 else 1;
+        const job = GridJob{
+            .file = file,
+            .grid = g,
+            .dest = try canvas(a, g, &first, dx, dy),
+            .samples = first.storage.len,
+            .limit = limit,
+            .tw = first.picture.y.width,
+            .th = first.picture.y.height,
+            .dx = dx,
+            .dy = dy,
+            .stop = .init(g.tiles.len),
+        };
+        errdefer a.free(job.dest.storage);
+        try job.place(&first, 0);
+        return job;
+    }
+
+    fn place(job: *const GridJob, tile: *const Native, i: usize) !void {
+        const dest = &job.dest;
+        if (tile.picture.y.width != job.tw or tile.picture.y.height != job.th or
+            tile.format != dest.format or !std.meta.eql(tile.color, dest.color)) return error.InconsistentTiles;
+        const x = (i % job.grid.columns) * job.tw;
+        const y = (i / job.grid.columns) * job.th;
+        try paste(dest.picture.y, tile.picture.y, x, y);
+        if (tile.format != 0) {
+            try paste(dest.picture.cb.?, tile.picture.cb.?, x / job.dx, y / job.dy);
+            try paste(dest.picture.cr.?, tile.picture.cr.?, x / job.dx, y / job.dy);
+        }
+    }
+
+    fn decodeTile(job: *const GridJob, a: Allocator, i: usize) !void {
+        const child = job.file.item(job.grid.tiles[i]) orelse return error.UnknownItem;
+        const tile = try coded(a, child, job.limit, true);
+        defer a.free(tile.storage);
+        try job.place(&tile, i);
+    }
+
+    fn run(job: *GridJob, scratch: []u8) void {
+        while (true) {
+            const i = job.next.fetchAdd(1, .monotonic);
+            if (i >= job.stop.load(.monotonic)) return;
+            var arena = std.heap.FixedBufferAllocator.init(scratch);
+            job.decodeTile(arena.allocator(), i) catch {
+                // Retry from the earliest failed tile after joining. This
+                // handles unusually large scratch needs and preserves the
+                // serial error order even if a later tile finishes first.
+                _ = job.stop.fetchMin(i, .monotonic);
+                return;
+            };
+        }
+    }
+
+    // Return the first index still requiring serial decoding.
+    fn parallel(job: *GridJob, a: Allocator, requested: u8) usize {
+        if (builtin.single_threaded or requested == 1 or job.grid.tiles.len < 3) return 1;
+        const max_threads = 8;
+        const budget = 32 * 1024 * 1024;
+        // Allow one extra byte per sample for filters and a small allowance
+        // for fragmented NAL units. This estimate never limits valid input.
+        const stride = job.samples *| 3 +| 4096;
+        const wanted = if (requested != 0) requested else blk: {
+            if (@as(u64, job.grid.output.width) * job.grid.output.height < 256 * 256) return 1;
+            break :blk std.Thread.getCpuCount() catch 1;
+        };
+        const count = @min(wanted, max_threads, job.grid.tiles.len - 1, budget / stride);
+        if (count < 2) return 1;
+        const scratch = a.alloc(u8, count * stride) catch return 1;
+        defer a.free(scratch);
+        var threads: [max_threads - 1]std.Thread = undefined;
+        var started: usize = 0;
+        for (1..count) |i| {
+            threads[started] = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{ job, scratch[i * stride ..][0..stride] }) catch break;
+            started += 1;
+        }
+        if (started == 0) return 1;
+        job.run(scratch[0..stride]);
+        for (threads[0..started]) |thread| thread.join();
+        return job.stop.load(.monotonic);
+    }
+};
+
+pub fn assemble(a: Allocator, file: *const heif.Container, item: *const heif.Item, limit: u64, threads: u8) !Native {
     const g = item.grid orelse return coded(a, item, limit, false);
     try checkProperties(item, false);
     if (@as(u64, g.output.width) * g.output.height > limit) return error.PixelLimitExceeded;
-    var out: ?Native = null;
-    errdefer if (out) |n| a.free(n.storage);
-    var tw: usize = 0;
-    var th: usize = 0;
-    for (g.tiles, 0..) |id, i| {
-        const child = file.item(id) orelse return error.UnknownItem;
-        const tile = try coded(a, child, limit, true);
-        defer a.free(tile.storage);
-        const dx: usize = if (tile.format == 1 or tile.format == 2) 2 else 1;
-        const dy: usize = if (tile.format == 1) 2 else 1;
-        if (i == 0) {
-            tw = tile.picture.y.width;
-            th = tile.picture.y.height;
-            out = try canvas(a, g, &tile, dx, dy);
-        }
-        const dest = &out.?;
-        if (tile.picture.y.width != tw or tile.picture.y.height != th or tile.format != dest.format or !std.meta.eql(tile.color, dest.color)) return error.InconsistentTiles;
-        const x = (i % g.columns) * tw;
-        const y = (i / g.columns) * th;
-        try paste(dest.picture.y, tile.picture.y, x, y);
-        if (tile.format != 0) {
-            try paste(dest.picture.cb.?, tile.picture.cb.?, x / dx, y / dy);
-            try paste(dest.picture.cr.?, tile.picture.cr.?, x / dx, y / dy);
-        }
-    }
-    if (out == null) return error.InvalidGrid;
-    try out.?.applyColor(item);
-    return out.?;
+    if (g.tiles.len == 0) return error.InvalidGrid;
+
+    var job = try GridJob.init(a, file, g, limit);
+    errdefer a.free(job.dest.storage);
+    const start = job.parallel(a, threads);
+    for (start..g.tiles.len) |i| try job.decodeTile(a, i);
+    try job.dest.applyColor(item);
+    return job.dest;
 }

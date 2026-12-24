@@ -39,6 +39,8 @@ pub const decodeItem = image.decodeItem;
 pub const depthItem = image.depthItem;
 pub const alphaItem = image.alphaItem;
 pub const decodePlanes = image.decodePlanes;
+pub const decodePlanesWithOptions = image.decodePlanesWithOptions;
+pub const PlaneDecodeOptions = image.PlaneDecodeOptions;
 pub const PlanarImage = image.PlanarImage;
 
 const testing = std.testing;
