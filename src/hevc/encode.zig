@@ -1,5 +1,6 @@
-//! Single-IDR lossless HEVC. Every 8x8 CU uses transquant bypass and
-//! four 4x4 luma transform units. Reconstructed neighbors equal the input.
+//! Single-IDR HEVC. Each 8x8 CU uses four 4x4 luma transform units.
+//! Lossless uses transquant bypass. Lossy prediction uses decoded neighbors.
+const transform = @import("transform.zig");
 const std = @import("std");
 const cabac = @import("cabac.zig");
 const intra = @import("intra.zig");
@@ -10,10 +11,49 @@ const Plane = @import("predict.zig").Plane;
 const Stream = write.Stream;
 const Arithmetic = write.Arithmetic;
 
+pub const Compression = union(enum) {
+    lossless,
+    /// 0..100, higher is finer. Even quality 100 uses quantization.
+    quality: u8,
+    /// Explicit HEVC luma QP, 0..51.
+    qp: u8,
+};
+
 pub const Options = struct {
+    compression: Compression = .lossless,
+    /// Applied to both chroma planes before HEVC chroma QP mapping.
+    chroma_qp_offset: i8 = 0,
     /// VUI signalling only. The encoder never rescales samples.
     full_range: bool = true,
     chroma_location: u8 = 0,
+};
+
+// Resolve once for the entire grid. The PPS, CABAC initialization and
+// local reconstruction must all agree on the same component quantizers.
+const Quantization = struct {
+    qp: ?i32,
+    offset: i32,
+
+    fn init(opts: Options, depth: u32, format: u32) !Quantization {
+        const qp: ?i32 = switch (opts.compression) {
+            .lossless => null,
+            .qp => |q| if (q <= 51) q else return error.InvalidQp,
+            .quality => |q| blk: {
+                if (q > 100) return error.InvalidQuality;
+                // Older FFmpeg builds have incomplete inverse scaling
+                // tables for 12-bit QP 50 and 51. Direct QP stays exact.
+                const mapped = ((100 - @as(u32, q)) * 51 + 50) / 100;
+                break :blk @intCast(if (depth == 12) @min(mapped, 49) else mapped);
+            },
+        };
+        const offset: i32 = opts.chroma_qp_offset;
+        if (offset < -12 or offset > 12 or (offset != 0 and (qp == null or format == 0))) return error.InvalidChromaQpOffset;
+        // Signal only the effective offset when chroma QP would saturate.
+        // 4:2:0 maps 44..57 to 38..51 before the bit-depth adjustment.
+        const max_qp: i32 = if (format == 1) 57 else 51;
+        const ceiling = if (depth == 12 and opts.compression == .quality) max_qp - 2 else max_qp;
+        return .{ .qp = qp, .offset = @min(offset, ceiling - (qp orelse 0)) };
+    }
 };
 
 const Layout = struct {
@@ -81,7 +121,7 @@ fn ordering(s: *Stream) !void {
     try s.ue(0);
 }
 
-fn headers(s: *Stream, depth: u32, width: u32, height: u32, l: Layout, opts: Options) !void {
+fn headers(s: *Stream, depth: u32, width: u32, height: u32, l: Layout, opts: Options, quant: Quantization) !void {
     try s.start(32);
     try s.bits(0x0c01ffff, 32); // VPS 0, one layer and temporal sublayer
     try profile(s, depth);
@@ -142,14 +182,16 @@ fn headers(s: *Stream, depth: u32, width: u32, height: u32, l: Layout, opts: Opt
     try s.bits(0, 7); // no dependent slices, output flags, sign hiding or CABAC init
     try s.ue(0);
     try s.ue(0);
-    try s.ue(0); // init_qp_minus26 = 0
+    const qp = quant.qp;
+    try s.se((qp orelse 26) - 26);
     try s.bits(0, 3); // no constrained prediction, transform skip or CU delta
-    try s.ue(0);
-    try s.ue(0);
+    try s.se(quant.offset);
+    try s.se(quant.offset);
     try s.bits(0, 3); // slice chroma offsets and weighted prediction
-    try s.flag(true); // transquant_bypass_enabled_flag
+    try s.flag(qp == null); // transquant_bypass_enabled_flag
     try s.bits(0, 3); // tiles, WPP, loop filter across slices
-    try s.bits(0b101, 3); // deblocking disabled, no overrides
+    // Use default in-loop deblocking for quantized pictures only.
+    if (qp == null) try s.bits(0b101, 3) else try s.flag(false);
     try s.bits(0, 2); // scaling lists and list modification
     try s.ue(0);
     try s.bits(0, 2);
@@ -169,21 +211,37 @@ fn sample(p: Plane, x: usize, y: usize) i32 {
     return p.row(@min(y, p.height - 1))[@min(x, p.width - 1)];
 }
 
+// A CTU row needs its own 16 lines and the last line of the preceding
+// row. Intra prediction always uses unfiltered reconstructed samples.
+const History = struct {
+    data: []u16,
+    stride: usize,
+    qp: u32,
+
+    fn at(h: History, x: usize, y: usize) *u16 {
+        return &h.data[(y % 17) * h.stride + x];
+    }
+};
+
+fn reference(p: Plane, history: ?History, x: usize, y: usize) i32 {
+    return if (history) |h| h.at(x, y).* else sample(p, x, y);
+}
+
 const Block = struct {
     diff: [16]i16,
     cost: u32,
 
     // Only the adjacent four samples enter DC and axial predictions.
     // Replicate edges for coded padding and substitute absent references.
-    fn predict(p: Plane, x: usize, y: usize, mode: u8, luma: bool) Block {
+    fn predict(p: Plane, history: ?History, x: usize, y: usize, mode: u8, luma: bool) Block {
         const mid = @as(i32, 1) << @intCast(p.depth - 1);
-        const corner = if (x == 0 and y == 0) mid else sample(p, x -| 1, y -| 1);
+        const corner = if (x == 0 and y == 0) mid else reference(p, history, x -| 1, y -| 1);
         var top: [4]i32 = undefined;
         var left: [4]i32 = undefined;
         var sum: i32 = 4;
         for (0..4) |i| {
-            top[i] = if (y == 0) corner else sample(p, x + i, y - 1);
-            left[i] = if (x == 0) corner else sample(p, x - 1, y + i);
+            top[i] = if (y == 0) corner else reference(p, history, x + i, y - 1);
+            left[i] = if (x == 0) corner else reference(p, history, x - 1, y + i);
             sum += top[i] + left[i];
         }
         const dc = sum >> 3;
@@ -208,6 +266,19 @@ const Block = struct {
             block.diff[j * 4 + i] = @intCast(v);
             block.cost += @abs(v);
         };
+        if (history) |h| {
+            const residuals = block.diff;
+            transform.quantize4(&block.diff, h.qp, p.depth, luma);
+            var decoded = block.diff;
+            block.cost = 0;
+            for (decoded) |level| block.cost += @abs(level);
+            if (block.cost != 0) transform.inverse(&decoded, 4, h.qp, p.depth, luma, false, null);
+            for (0..4) |j| for (0..4) |i| {
+                const k = 4 * j + i;
+                const pred = sample(p, x + i, y + j) - residuals[k];
+                h.at(x + i, y + j).* = @intCast(std.math.clamp(pred + decoded[k], 0, 2 * mid - 1));
+            };
+        }
         return block;
     }
 };
@@ -301,16 +372,17 @@ const Encoder = struct {
     c: cabac.IntraContexts,
     pic: Picture,
     layout: Layout,
+    history: [3]?History = @splat(null),
     left: [2]u8 = undefined,
     above: [2]u8 = undefined,
 
     fn unit(e: *Encoder, x: usize, y: usize) !void {
         const c = &e.c;
         const a = &e.a;
-        try a.decision(&c.transquant_bypass, true);
+        if (e.history[0] == null) try a.decision(&c.transquant_bypass, true);
         try a.decision(&c.part_mode, true);
-        // Measure the four luma blocks together. All use the same mode,
-        // but each references its own already reconstructed perimeter.
+        // Rank modes by source-domain SAD. Only the selected mode needs
+        // the closed prediction loop and a forward/inverse transform.
         var mode: u8 = 1;
         var best: u32 = std.math.maxInt(u32);
         var luma: [4]Block = undefined;
@@ -318,7 +390,7 @@ const Encoder = struct {
             var trial: [4]Block = undefined;
             var score: u32 = 0;
             for (&trial, 0..) |*b, i| {
-                b.* = Block.predict(e.pic.y, x + 4 * (i % 2), y + 4 * (i / 2), m, true);
+                b.* = Block.predict(e.pic.y, null, x + 4 * (i % 2), y + 4 * (i / 2), m, true);
                 score += b.cost;
             }
             if (score < best) {
@@ -327,6 +399,11 @@ const Encoder = struct {
                 luma = trial;
             }
             if (best == 0) break;
+        }
+        if (e.history[0]) |h| {
+            for (&luma, 0..) |*b, i| {
+                b.* = Block.predict(e.pic.y, h, x + 4 * (i % 2), y + 4 * (i / 2), mode, true);
+            }
         }
         const row = (y / 8) % 2;
         const col = (x / 8) % 2;
@@ -350,7 +427,7 @@ const Encoder = struct {
             for ([_]Plane{ e.pic.cb.?, e.pic.cr.? }, 0..) |p, k| {
                 const cols: usize = if (fmt == 3) 2 else 1;
                 for (color[k][0..n], 0..) |*b, i| {
-                    b.* = Block.predict(p, x / e.layout.dx + 4 * (i % cols), y / e.layout.dy + 4 * (i / cols), mode, false);
+                    b.* = Block.predict(p, e.history[k + 1], x / e.layout.dx + 4 * (i % cols), y / e.layout.dy + 4 * (i / cols), mode, false);
                     present[k] = present[k] or b.cost != 0;
                 }
                 if (fmt == 2) {
@@ -401,6 +478,7 @@ const Encoder = struct {
 pub const Tiles = struct {
     pic: Picture,
     options: Options,
+    quant: Quantization,
     coded: Layout,
     width: u32,
     height: u32,
@@ -409,6 +487,7 @@ pub const Tiles = struct {
 
     pub fn init(pic: Picture, options: Options, w: usize, h: usize) !Tiles {
         const l = try layout(pic, w, h);
+        const quant = try Quantization.init(options, pic.y.depth, l.format);
         if (w % l.dx != 0 or h % l.dy != 0) return error.InvalidTileSize;
         const columns = (pic.y.width - 1) / w + 1;
         const rows = (pic.y.height - 1) / h + 1;
@@ -416,6 +495,7 @@ pub const Tiles = struct {
         return .{
             .pic = pic,
             .options = options,
+            .quant = quant,
             .coded = l,
             .width = @intCast(w),
             .height = @intCast(h),
@@ -442,7 +522,7 @@ pub const Tiles = struct {
     pub fn first(t: *const Tiles, allocator: std.mem.Allocator) ![]u8 {
         var s = Stream{ .allocator = allocator };
         errdefer s.bytes.deinit(allocator);
-        try headers(&s, t.pic.y.depth, t.width, t.height, t.coded, t.options);
+        try headers(&s, t.pic.y.depth, t.width, t.height, t.coded, t.options, t.quant);
         try t.slice(&s, 0);
         return s.bytes.toOwnedSlice(allocator);
     }
@@ -464,14 +544,32 @@ pub const Tiles = struct {
             .cr = if (t.pic.cr) |p| t.view(p, i, l.dx, l.dy) else null,
         };
         try sliceHeader(s);
-        var e = Encoder{ .a = .{ .stream = s }, .c = cabac.IntraContexts.init(26), .pic = pic, .layout = l };
+        const qp = t.quant.qp;
+        var e = Encoder{ .a = .{ .stream = s }, .c = cabac.IntraContexts.init(qp orelse 26), .pic = pic, .layout = l };
+        const yn: usize = 17 * l.width;
+        const cn = if (l.format == 0) 0 else yn / l.dx;
+        const rows = if (qp != null) try s.allocator.alloc(u16, yn + 2 * cn) else null;
+        defer if (rows) |buf| s.allocator.free(buf);
+        if (rows) |buf| {
+            const depth = pic.y.depth;
+            const yqp = @as(u32, @intCast(qp.?)) + 6 * (depth - 8);
+            const cqp = transform.chromaQp(qp.?, t.quant.offset, depth, l.format);
+            e.history[0] = .{ .data = buf[0..yn], .stride = l.width, .qp = yqp };
+            for (0..2) |k| e.history[k + 1] = .{ .data = buf[yn + k * cn ..][0..cn], .stride = l.width / l.dx, .qp = cqp };
+        }
         try e.picture();
     }
 };
 
 /// Encode one planar picture to an owned Annex B VPS/SPS/PPS/IDR stream.
 /// Samples are read only. Free the returned slice with the supplied allocator.
-pub fn encodeLossless(allocator: std.mem.Allocator, pic: Picture, options: Options) ![]u8 {
+pub fn encodeIntra(allocator: std.mem.Allocator, pic: Picture, options: Options) ![]u8 {
     const tiles = try Tiles.init(pic, options, pic.y.width, pic.y.height);
     return tiles.first(allocator);
+}
+
+/// Explicit lossless entry point. Reject contradictory compression options.
+pub fn encodeLossless(allocator: std.mem.Allocator, pic: Picture, options: Options) ![]u8 {
+    if (options.compression != .lossless) return error.InvalidCompression;
+    return encodeIntra(allocator, pic, options);
 }

@@ -1,4 +1,4 @@
-//! Inverse scaling and integer transforms, H.265 §8.6.
+//! Quantization, inverse scaling and integer transforms, H.265 §8.6.
 const std = @import("std");
 const Matrix = @import("sets.zig").Matrix;
 
@@ -10,9 +10,13 @@ pub fn chromaQp(qp: i32, offset: i32, depth: u32, format: u32) u32 {
     return @intCast(mapped + bias);
 }
 
-fn scale(coeff: []i16, n: usize, qp: u32, depth: u32, matrix: ?*const Matrix) void {
+fn stepSize(qp: u32) i64 {
     const factors = [_]i64{ 40, 45, 51, 57, 64, 72 };
-    const factor = factors[qp % 6] << @intCast(qp / 6);
+    return factors[qp % 6] << @intCast(qp / 6);
+}
+
+fn scale(coeff: []i16, n: usize, qp: u32, depth: u32, matrix: ?*const Matrix) void {
+    const factor = stepSize(qp);
     const shift: u6 = @intCast(depth + @ctz(n) - 5);
     const round = @as(i64, 1) << (shift - 1);
     const step = @max(1, n / 8);
@@ -42,6 +46,35 @@ const basis = dct();
 const dst = [4][4]i16{
     .{ 29, 55, 74, 84 }, .{ 74, 74, 0, -74 }, .{ 84, -29, -74, 55 }, .{ 55, -84, 74, -29 },
 };
+
+// Transform each row into a column. The second pass restores raster
+// order. Use the decoder's integer basis, transposed relative to pass().
+fn forwardPass(src: *const [16]i16, out: *[16]i16, sine: bool, shift: u5) void {
+    const round = @as(i32, 1) << (shift - 1);
+    for (0..4) |y| for (0..4) |k| {
+        const row = if (sine) dst[k] else basis[8 * k][0..4].*;
+        var sum = round;
+        inline for (0..4) |x| sum += @as(i32, src[4 * y + x]) * row[x];
+        out[4 * k + y] = std.math.lossyCast(i16, sum >> shift);
+    };
+}
+
+/// Forward 4x4 transform and nearest-level quantization for flat scaling
+/// lists. qp includes the component bit-depth adjustment.
+pub fn quantize4(coeff: *[16]i16, qp: u32, depth: u32, luma: bool) void {
+    const shift: u5 = @intCast(depth - 7);
+    var tmp: [16]i16 = undefined;
+    forwardPass(coeff, &tmp, luma, shift);
+    forwardPass(&tmp, coeff, luma, 8);
+    // Invert scale() with n=4 and weight=16. Round the magnitude
+    // symmetrically so opposite residuals have equal coding cost.
+    const step = stepSize(qp);
+    for (coeff) |*v| {
+        const magnitude = @as(i64, @abs(v.*)) << shift;
+        const level = @divTrunc(magnitude + (step >> 1), step);
+        v.* = @intCast(if (v.* < 0) -level else level);
+    }
+}
 
 // Transform columns into transposed rows. The second pass restores raster order.
 fn pass(src: []const i16, out: []i16, n: usize, sine: bool, shift: u5) void {
@@ -89,4 +122,19 @@ test "inverse scaling uses separate DC weights, clipping and skip rounding" {
     small[1] = -8;
     inverse(&small, 4, 0, 8, true, true, null);
     try std.testing.expectEqualSlices(i16, &.{ 5, -5 }, small[0..2]);
+}
+
+test "4x4 chroma DC scales by six QP steps and reconstructs a constant" {
+    for ([_]u32{ 8, 10, 12 }) |depth| {
+        const value = @as(i16, 10) << @intCast(depth - 8);
+        const bias = 6 * (depth - 8);
+        for ([_]u32{ 0, 6, 12 }, [_]i16{ 64, 32, 16 }) |qp, expected| {
+            var coeff: [16]i16 = @splat(value);
+            quantize4(&coeff, qp + bias, depth, false);
+            try std.testing.expectEqual(expected, coeff[0]);
+            try std.testing.expectEqualSlices(i16, &(@as([15]i16, @splat(0))), coeff[1..]);
+            inverse(&coeff, 4, qp + bias, depth, false, false, null);
+            for (coeff) |v| try std.testing.expectEqual(value, v);
+        }
+    }
 }

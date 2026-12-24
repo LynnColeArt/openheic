@@ -33,7 +33,7 @@ fn compare(img: *const c.heif_image, channel: c.heif_channel, expected: heic.hev
     }
 }
 
-fn roundTrip(bits: u32, full: bool, tiled: bool) !void {
+fn roundTrip(bits: u32, full: bool, tiled: bool, compression: heic.Compression) !void {
     // Deliberately include YCbCr combinations outside the RGB gamut.
     // Even a visually plausible RGB intermediate will lose these samples.
     const w = 130;
@@ -52,6 +52,7 @@ fn roundTrip(bits: u32, full: bool, tiled: bool) !void {
     alpha.samples = &mask;
     const tile: ?heic.TileSize = if (tiled) .{ .width = 64, .height = 64 } else null;
     const bytes = try heic.encode(t.allocator, .{ .y = y, .cb = cb, .cr = cr }, .{
+        .compression = compression,
         .tile_size = tile,
         .alpha = alpha,
         .color = .{ .full_range = full, .primaries = 1, .transfer = 1, .matrix = if (full) 6 else 1 },
@@ -71,9 +72,16 @@ fn roundTrip(bits: u32, full: bool, tiled: bool) !void {
     var img: ?*c.heif_image = null;
     try check(c.heif_decode_image(handle, &img, c.heif_colorspace_YCbCr, c.heif_chroma_420, opts));
     defer c.heif_image_release(img);
-    try compare(img.?, c.heif_channel_Y, y);
-    try compare(img.?, c.heif_channel_Cb, cb);
-    try compare(img.?, c.heif_channel_Cr, cr);
+    // Compare lossy output to the independent native reconstruction.
+    // Always check both auxiliary planes against their original samples.
+    var file = try heic.parse(t.allocator, bytes);
+    defer file.deinit();
+    var decoded = try heic.decodePlanes(t.allocator, &file, file.primary_id, 20000);
+    defer decoded.deinit();
+    const expected = if (compression == .lossless) heic.hevc.Picture{ .y = y, .cb = cb, .cr = cr } else decoded.planes;
+    try compare(img.?, c.heif_channel_Y, expected.y);
+    try compare(img.?, c.heif_channel_Cb, expected.cb.?);
+    try compare(img.?, c.heif_channel_Cr, expected.cr.?);
 
     try t.expect(c.heif_image_handle_has_alpha_channel(handle) != 0);
     try compare(img.?, c.heif_channel_Alpha, alpha);
@@ -94,8 +102,9 @@ test "libheif preserves YCbCr, alpha and nonlinear depth with and without grids"
     defer c.heif_deinit();
     for ([_]u32{ 8, 10, 12 }) |bits| {
         for ([_]bool{ false, true }) |tiled| {
-            try roundTrip(bits, true, tiled);
-            try roundTrip(bits, false, tiled);
+            try roundTrip(bits, true, tiled, .lossless);
+            try roundTrip(bits, false, tiled, .lossless);
+            try roundTrip(bits, true, tiled, .{ .qp = 32 });
         }
     }
 }

@@ -20,6 +20,8 @@ pub const DepthImage = struct {
 };
 
 pub const Options = struct {
+    compression: hevc.Compression = .lossless,
+    chroma_qp_offset: i8 = 0,
     color: Color = .{ .full_range = true },
     icc_profile: ?[]const u8 = null,
     /// Maximum visible tile dimensions. Alpha follows the primary grid.
@@ -229,7 +231,8 @@ fn mono(y: hevc.Plane) hevc.Picture {
     return .{ .y = y, .cb = null, .cr = null };
 }
 
-/// Encode losslessly and return a complete file owned by the caller.
+/// Encode a complete file owned by the caller. Only the primary image
+/// uses the selected compression. Alpha and depth always use bypass.
 pub fn encode(a: Allocator, primary: hevc.Picture, opts: Options) ![]u8 {
     return encodeCanvas(a, primary, opts, null);
 }
@@ -239,7 +242,12 @@ pub fn encode(a: Allocator, primary: hevc.Picture, opts: Options) ![]u8 {
 pub fn encodeCanvas(a: Allocator, primary: hevc.Picture, opts: Options, canvas: ?TileSize) ![]u8 {
     var p = Plan{ .a = a };
     defer p.deinit();
-    try p.encodeLayer(.primary, primary, opts.tile_size, .{ .full_range = opts.color.full_range, .chroma_location = opts.color.chroma_location }, canvas);
+    try p.encodeLayer(.primary, primary, opts.tile_size, .{
+        .full_range = opts.color.full_range,
+        .chroma_location = opts.color.chroma_location,
+        .compression = opts.compression,
+        .chroma_qp_offset = opts.chroma_qp_offset,
+    }, canvas);
     if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{}, null);
     if (opts.depth) |d| {
         try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{}, null);

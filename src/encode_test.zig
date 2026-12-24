@@ -125,3 +125,80 @@ test "re-encode independently generated depth ramps at every supported precision
         try roundTrip(map.planes, 0, true);
     }
 }
+
+const Measurement = struct { len: usize, error_squared: u64 };
+
+fn measureLossy(pic: h.Picture, opts: h.EncodeOptions, qp: i32, offset: i32) !Measurement {
+    const bytes = try h.encodeIntra(t.allocator, pic, opts);
+    defer t.allocator.free(bytes);
+    var stream = h.AnnexB{ .rest = bytes };
+    _ = try stream.next();
+    const s = try (try stream.next()).?.sps();
+    const p = try (try stream.next()).?.pps();
+    const sl = try (try stream.next()).?.intraSlice(&s, &p);
+    try t.expect(!p.transquant_bypass and !p.deblocking_disabled);
+    try t.expectEqual(qp, sl.independent.?.qp);
+    try t.expectEqual(offset, p.cb_qp_offset);
+    try t.expectEqual(offset, p.cr_qp_offset);
+    const buf = try t.allocator.alloc(u16, try h.sampleCount(&s));
+    defer t.allocator.free(buf);
+    const decoded = (try h.decode(t.allocator, &s, &p, &sl, buf)).visible;
+    var sse: u64 = 0;
+    for ([_]?h.Plane{ pic.y, pic.cb, pic.cr }, [_]?h.Plane{ decoded.y, decoded.cb, decoded.cr }) |src, dst| {
+        const input = src orelse continue;
+        const output = dst.?;
+        try t.expectEqual(input.width, output.width);
+        try t.expectEqual(input.height, output.height);
+        for (0..input.height) |y| for (input.row(y), output.row(y)) |a, b| {
+            const diff = @as(i32, a) - b;
+            sse += @intCast(diff * diff);
+        };
+    }
+    return .{ .len = bytes.len, .error_squared = sse };
+}
+
+test "intra QP controls rate and distortion across depths, formats and CTU rows" {
+    for ([_]u32{ 8, 10, 12 }) |depth| for (0..4) |fmt| {
+        var data: [3][41 * 34]u16 = undefined;
+        const cw: usize = if (fmt == 3) 38 else 19;
+        const ch: usize = if (fmt == 1) 17 else 34;
+        const pic = h.Picture{
+            .y = plane(&data[0], 38, 34, depth),
+            .cb = if (fmt != 0) plane(&data[1], cw, ch, depth) else null,
+            .cr = if (fmt != 0) plane(&data[2], cw, ch, depth) else null,
+        };
+        for (&data, 0..) |*samples, k| for (samples, 0..) |*v, i| {
+            const pattern = (i * 17 + i / 41 * 23 + k * 31 + i * i % 37) % 256;
+            v.* = @as(u16, @intCast(pattern)) << @intCast(depth - 8);
+        };
+        const before = data;
+        const offset: i8 = if (fmt == 0) 0 else -3;
+        const fine = try measureLossy(pic, .{ .compression = .{ .quality = 75 }, .chroma_qp_offset = offset }, 13, offset);
+        const coarse = try measureLossy(pic, .{ .compression = .{ .qp = 39 }, .chroma_qp_offset = offset }, 39, offset);
+        try t.expect(fine.len > coarse.len);
+        try t.expect(fine.error_squared > 0 and fine.error_squared < coarse.error_squared);
+        // Detect prediction drift, especially across the rolling row buffer.
+        const scale = @as(u64, 1) << @intCast(depth - 8);
+        try t.expect(fine.error_squared < 9 * scale * scale * (38 * 34 + if (fmt == 0) 0 else 2 * cw * ch));
+        try t.expectEqualDeep(before, data);
+    };
+}
+
+test "quality endpoints, explicit QP, chroma saturation and invalid controls" {
+    var buf: [11 * 8]u16 = @splat(600);
+    const p = plane(&buf, 8, 8, 12);
+    const pic = h.Picture{ .y = p, .cb = p, .cr = p };
+    _ = try measureLossy(pic, .{ .compression = .{ .quality = 0 }, .chroma_qp_offset = 12 }, 49, 0);
+    _ = try measureLossy(pic, .{ .compression = .{ .qp = 51 }, .chroma_qp_offset = 3 }, 51, 0);
+    _ = try measureLossy(pic, .{ .compression = .{ .quality = 100 }, .chroma_qp_offset = 12 }, 0, 12);
+    const quality = try h.encodeIntra(t.allocator, pic, .{ .compression = .{ .quality = 50 } });
+    defer t.allocator.free(quality);
+    const qp = try h.encodeIntra(t.allocator, pic, .{ .compression = .{ .qp = 26 } });
+    defer t.allocator.free(qp);
+    try t.expectEqualSlices(u8, quality, qp);
+    try t.expectError(error.InvalidQp, h.encodeIntra(t.allocator, pic, .{ .compression = .{ .qp = 52 } }));
+    try t.expectError(error.InvalidQuality, h.encodeIntra(t.allocator, pic, .{ .compression = .{ .quality = 101 } }));
+    try t.expectError(error.InvalidChromaQpOffset, h.encodeIntra(t.allocator, pic, .{ .compression = .{ .qp = 26 }, .chroma_qp_offset = -13 }));
+    try t.expectError(error.InvalidChromaQpOffset, h.encodeIntra(t.allocator, pic, .{ .chroma_qp_offset = 1 }));
+    try t.expectError(error.InvalidCompression, h.encodeLossless(t.allocator, pic, .{ .compression = .{ .qp = 0 } }));
+}

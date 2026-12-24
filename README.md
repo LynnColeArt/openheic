@@ -1,7 +1,7 @@
 # openheic
 
 A native Zig library for HEIC still images. Decode a primary image to packed
-RGB or RGBA, write lossless HEIC with optional grids, alpha and depth,
+RGB or RGBA, write lossless or lossy HEIC with grids, alpha and depth,
 or inspect the HEIF container without decoding pixels. Use Zig 0.16.0
 and import the `openheic` module. The library needs no libc or external dependencies.
 
@@ -85,7 +85,7 @@ Choose `.chroma` in the last argument to control conversion.
 | `.yuv420` | YCbCr | One centered chroma sample per 2×2 block |
 
 For example, pass `.{ .chroma = .yuv420, .bit_depth = 10 }` for 10-bit
-4:2:0. The HEVC coding step preserves the resulting planes exactly.
+4:2:0. The default HEVC coding step preserves the resulting planes exactly.
 YCbCr rounding, subsampling and reducing bit depth can change RGB values.
 
 The default color tags describe sRGB with full range. YCbCr uses the
@@ -104,6 +104,49 @@ to the requested size, even for a single tile.
 `heic.PixelEncodeOptions` also accepts `.tile_size`, `.icc_profile` and
 `.depth` as described below. The conversion allocates a full planar
 image, including alpha when present.
+
+## Choose compression quality
+
+`encodePixels`, `encode` and `hevc.encodeIntra` accept the same
+`.compression` setting. It defaults to `.lossless`. Only the primary
+image is quantized. Alpha and depth always use lossless HEVC at their
+stored bit depths.
+
+```zig
+pub fn writePhoto(allocator: std.mem.Allocator, input: heic.Pixels) ![]u8 {
+    return heic.encodePixels(allocator, input, .{
+        .chroma = .yuv420,
+        .compression = .{ .quality = 75 },
+        .tile_size = .{ .width = 512, .height = 512 },
+    });
+}
+```
+
+| Compression | Behavior |
+| --- | --- |
+| `.lossless` | Bypass transforms and quantization. |
+| `.{ .quality = 75 }` | Quality 0–100. Higher values preserve more detail. |
+| `.{ .qp = 26 }` | Set the HEVC luma quantization parameter directly, from 0 to 51. Higher values mean coarser quantization. |
+
+Quality maps to the nearest integer QP using
+`round((100 - quality) * 51 / 100)`. Quality 75 selects QP 13 and
+quality 50 selects QP 26. Even quality 100 (QP 0) uses quantization.
+Use `.lossless` for exact stored samples. These are constant-QP settings.
+File size and visual quality depend on the image.
+
+For lossy color pictures, `.chroma_qp_offset` shifts both chroma QPs by
+−12 to +12 before HEVC chroma mapping and clipping. The default is zero.
+A negative offset keeps more color detail. For example, pass
+`.{ .compression = .{ .qp = 28 }, .chroma_qp_offset = -2 }` to
+`heic.encode` for a planar YCbCr picture. For identity RGB the offset
+affects the blue and red planes.
+
+For 12-bit pictures, quality mode limits effective component QPs to 49.
+Some FFmpeg builds decode QP 50 and 51 incorrectly at this depth.
+Explicit QP mode keeps the requested luma QP. In stress tests, FFmpeg
+6.1.1 also differed on a few samples at 12-bit QP 49 with CPU
+optimizations enabled. Its scalar path, an upstream FFmpeg build and
+libde265 agreed with openheic on those pictures.
 
 ## Write a HEIC file from planar samples
 
@@ -164,7 +207,7 @@ pub fn writeTiled(
 ```
 
 Supply straight (unassociated) color and a full-resolution opacity plane.
-Zero is transparent and the maximum code is opaque. The encoder preserves
+Zero is transparent and the maximum code is opaque. Lossless RGB preserves
 the color samples even under fully transparent pixels. Omit `.tile_size`
 for a single picture, or omit `.alpha` when only tiling is needed.
 For existing streams, `muxHevc` accepts a single monochrome Annex B
@@ -214,7 +257,7 @@ zig test -lc -I"$prefix/include" -L"$prefix/lib" -rpath "$prefix/lib" -lheif \
   --dep openheic -Mroot=tools/libheif_test.zig -Mopenheic=src/root.zig
 ```
 
-## Encode a lossless HEVC picture
+## Encode an HEVC elementary stream
 
 `heic.hevc.encodeLossless` accepts the same `Picture` returned by
 `decodePlanes` and `hevc.decode`. It produces an Annex B elementary stream
@@ -251,10 +294,15 @@ Range signalling defaults to full range and never changes sample values.
 - Each visible dimension must be between 1 and 65,528. Edge replication
   and an SPS conformance window preserve non-block-aligned dimensions.
 - The encoder chooses DC, horizontal or vertical prediction per 8×8 coding
-  unit, then CABAC-codes exact 4×4 residuals with transquant bypass.
+  unit. In lossless mode it CABAC-codes exact 4×4 residuals with transquant bypass.
   It signals a Range Extensions still-picture profile. Decoders limited
   to Main or Main 10 may reject this profile.
 
+For a lossy stream, use `heic.hevc.encodeIntra(allocator, picture,
+.{ .compression = .{ .qp = 26 } })`. It uses 4×4 integer sine transforms
+for luma and cosine transforms for chroma, quantizes the coefficients
+and reconstructs each block before predicting its neighbors. A rolling
+buffer holds 17 rows per plane. Deblocking is enabled for lossy output.
 The stream contains one picture. Use `heic.encode` above for a complete file.
 
 ## Extract a depth map

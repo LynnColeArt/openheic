@@ -142,3 +142,39 @@ test "packed encoding rejects invalid views and incompatible color signalling" {
     try t.expectError(error.InvalidDimensions, h.encodePixels(a, input, .{}));
     try t.checkAllAllocationFailures(a, allocTest, .{});
 }
+
+fn lossyGrid(allocator: std.mem.Allocator) !void {
+    var pixels: [35 * 19 * 4]u8 = undefined;
+    for (&pixels, 0..) |*v, i| v.* = @truncate(i * 79 + i / 11);
+    var codes = [_]u16{ 0, 12, 247, 255 };
+    const bytes = try h.encodePixels(allocator, .{ .width = 35, .height = 19, .pixels = &pixels, .format = .rgba8 }, .{
+        .chroma = .yuv420,
+        .tile_size = .{ .width = 16, .height = 16 },
+        .compression = .{ .quality = 50 },
+        .chroma_qp_offset = 2,
+        .depth = .{ .plane = .{ .samples = &codes, .width = 2, .stride = 2, .height = 2, .depth = 8 } },
+    });
+    defer allocator.free(bytes);
+    var file = try h.parse(a, bytes);
+    defer file.deinit();
+    const tile = file.item(file.primary().grid.?.tiles[0]).?;
+    const config = try h.hevc.Config.parse(tile.property("hvcC").?.payload);
+    var units = config.units();
+    _ = try units.next();
+    _ = try units.next();
+    const pps = try (try units.next()).?.pps();
+    try t.expectEqual(26, pps.initial_qp);
+    try t.expectEqual(2, pps.cr_qp_offset);
+    try t.expect(!pps.transquant_bypass);
+    var img = try h.decode(a, bytes, .{ .format = .rgba8 });
+    defer img.deinit();
+    for (0..35 * 19) |i| try t.expectEqual(pixels[4 * i + 3], img.pixels[4 * i + 3]);
+    const d = (try h.depthItem(&file, file.primary_id)).?;
+    var depth = try h.decodePlanes(a, &file, d.id, 64);
+    defer depth.deinit();
+    for (0..2) |i| try t.expectEqualSlices(u16, codes[2 * i ..][0..2], depth.planes.y.row(i));
+}
+
+test "lossy grid keeps alpha and depth exact and frees prediction buffers on failure" {
+    try t.checkAllAllocationFailures(a, lossyGrid, .{});
+}

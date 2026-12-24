@@ -17,6 +17,8 @@ pub const Pixels = struct {
 
 pub const Chroma = enum { rgb, yuv444, yuv422, yuv420 };
 pub const Options = struct {
+    compression: hevc.Compression = .lossless,
+    chroma_qp_offset: i8 = 0,
     chroma: Chroma = .rgb,
     /// Defaults to 8 for byte channels and 12 for full-scale u16 channels.
     bit_depth: ?u32 = null,
@@ -179,6 +181,8 @@ pub fn encodePixels(a: std.mem.Allocator, input: Pixels, opts: Options) ![]u8 {
     convert(&src, &m, planes, alpha, identity, phase);
     return writer.encodeCanvas(a, planes, .{
         .color = c,
+        .compression = opts.compression,
+        .chroma_qp_offset = opts.chroma_qp_offset,
         .tile_size = opts.tile_size,
         .alpha = alpha,
         .depth = opts.depth,

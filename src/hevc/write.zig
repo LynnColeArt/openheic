@@ -50,6 +50,10 @@ pub const Stream = struct {
         try s.bits(value + 1, n + 1);
     }
 
+    pub fn se(s: *Stream, value: i32) !void {
+        try s.ue(2 * @abs(value) - @as(u32, @intFromBool(value > 0)));
+    }
+
     pub fn alignOne(s: *Stream) !void {
         try s.flag(true);
         while (s.used != 0) try s.flag(false);
