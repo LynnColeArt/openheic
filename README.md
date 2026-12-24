@@ -1,31 +1,59 @@
 # openheic
 
-A native Zig library for HEIC still images, starting with the HEIF container.
-The current API reads file type declarations without allocating memory or linking libc.
-Image decoding and encoding are planned.
+A native Zig library for HEIC still images. The HEIF container parser indexes
+items and locates compressed image data without copying it. Pixel decoding
+and encoding are planned.
 
 ## Inspect a file
 
-With the `openheic` module imported into your build, pass the file bytes to
-`fileType`. The compatible brand list borrows the input buffer.
+Use Zig 0.16.0 and import the `openheic` module. The library needs no libc or
+external dependencies.
 
 ```zig
-const openheic = @import("openheic");
+const std = @import("std");
+const heic = @import("openheic");
 
-pub fn declaresHeic(bytes: []const u8) !bool {
-    const ft = try openheic.fileType(bytes);
-    return ft.hasBrand("heic") or ft.hasBrand("heix");
+pub fn inspect(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var file = try heic.parse(allocator, bytes);
+    defer file.deinit();
+
+    const image = file.primary();
+    std.debug.print("primary {d} ({s})\n", .{ image.id, image.kind });
+    if (image.grid) |grid| {
+        for (grid.tiles) |id| {
+            const tile = file.item(id).?;
+            std.debug.print("tile {d}, {d} extents\n", .{ id, tile.extents.len });
+        }
+    }
 }
 ```
 
-The parser stops after the first top-level `ftyp` box. A brand declaration alone
-cannot establish that the primary image is present or decodable.
+Keep the input alive and immutable until `deinit`. The container owns the
+index and all association lists. Treat returned items and lists as read-only.
+For an allocation-free brand probe, use `try heic.fileType(bytes)` instead.
+It stops at the first file type box.
+
+## Container support
+
+- `items()` enumerates entries in file information order. `item(id)` looks up
+  a 16- or 32-bit item ID. Names, types, and hidden flags come from `infe` v2–3.
+- `item.extents` holds ordered byte slices from file-relative or `idat`-relative
+  locations (`iloc` v0–2). Concatenate them logically to read an item.
+- `item.properties.items` retains association order, essential flags and raw
+  payloads. `item.property("hvcC")` returns the first matching property.
+  `item.dimensions` reports `ispe` dimensions before display transforms.
+- `item.references.items` groups outgoing IDs by reference box. A grid exposes
+  its output size, rows, columns and row-major `dimg` targets. Repeated tile
+  IDs are allowed.
+
+The parser expects a picture handler, primary item and local data for each
+item. It rejects protected items, external references to data files and
+item-relative construction. It checks byte bounds, target IDs and grid
+counts. It does not validate codec payloads, enforce all brand requirements,
+apply transformations or traverse derived-image graphs. Consumers interpreting
+derived images must handle cycles and unsupported essential properties.
 
 ## Development
 
-Run `zig build test` with Zig 0.16.0. There are no external dependencies.
-
-The next milestone is to locate the primary image and resolve its properties
-and byte ranges. For a grid, that means resolving each referenced tile.
-The longer-term goal is to decode HEVC still images in Zig and verify the
-result against independent decoders.
+Run `zig build test` and `zig build test -Doptimize=ReleaseSafe`.
+The tests construct their own containers and require no downloaded samples.
