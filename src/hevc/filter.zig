@@ -1,5 +1,6 @@
 //! In-loop filters for a single intra slice. All coordinates in the metadata
 //! maps are luma coordinates, regardless of chroma subsampling.
+const simd = @import("simd.zig");
 const std = @import("std");
 const intra = @import("intra.zig");
 const deblock = @import("deblock.zig");
@@ -98,6 +99,10 @@ pub fn apply(f: State, walk: *const intra.Traversal, planes: [3]?Plane) void {
 }
 
 fn sao(f: State, plane: Plane, r: Region, dx: usize, dy: usize, id: usize) void {
+    f.saoRows(simd.lanes > 1, plane, r, dx, dy, id);
+}
+
+fn saoRows(f: State, comptime vectorized: bool, plane: Plane, r: Region, dx: usize, dy: usize, id: usize) void {
     // Keep two source rows. The row below is still untouched in the plane.
     var prev = f.rows[0..plane.width];
     var curr = f.rows[plane.width..][0..plane.width];
@@ -115,15 +120,106 @@ fn sao(f: State, plane: Plane, r: Region, dx: usize, dy: usize, id: usize) void 
                 x = end;
                 continue;
             }
-            while (x < end) : (x += 1) {
-                if (f.cells.len != 0 and f.cells[y * dy / 8 * f.stride + x * dx / 8].bypass) continue;
-                const v = curr[x];
-                const change = if (param.kind == .band) bandOffset(param, v, plane.depth) else edgeOffset(param, r, x, y, prev, curr, below);
-                dst[x] = @intCast(std.math.clamp(@as(i32, v) + change, 0, max));
+            const rows = Rows{ .prev = prev, .curr = curr, .below = below, .dst = dst };
+            if (vectorized) {
+                const cells = if (f.cells.len == 0) f.cells else f.cells[y * dy / 8 * f.stride ..];
+                rows.filterSpan(param, r, x, end, y, plane.depth, max, cells, 8 / dx);
+            } else {
+                while (x < end) : (x += 1) {
+                    if (f.cells.len != 0 and f.cells[y * dy / 8 * f.stride + x * dx / 8].bypass) continue;
+                    rows.scalar(param, r, x, y, plane.depth, max);
+                }
             }
+            x = end;
         }
         std.mem.swap([]u16, &prev, &curr);
     }
+}
+
+const Rows = struct {
+    prev: []const u16,
+    curr: []const u16,
+    below: []const u16,
+    dst: []u16,
+
+    inline fn scalar(rows: Rows, param: Component, r: Region, x: usize, y: usize, depth: u32, max: i32) void {
+        const v = rows.curr[x];
+        const change = if (param.kind == .band) bandOffset(param, v, depth) else edgeOffset(param, r, x, y, rows.prev, rows.curr, rows.below);
+        rows.dst[x] = @intCast(std.math.clamp(@as(i32, v) + change, 0, max));
+    }
+
+    fn filterSpan(rows: Rows, param: Component, r: Region, start: usize, end: usize, y: usize, depth: u32, max: i32, cells: []const deblock.Cell, cell_width: usize) void {
+        var x = start;
+        // Exclude unavailable neighbors only at tile boundaries.
+        // CTU boundaries inside the tile still use the original rows.
+        const edge = param.kind == .edge;
+        if (edge and param.position != 0 and (y == r.y or y + 1 == r.bottom)) return;
+        const sides = edge and param.position != 1;
+        if (sides and x == r.x) x += 1;
+        const stop = end - @as(usize, @intFromBool(sides and end == r.right));
+        while (x < stop) {
+            var limit = stop;
+            if (cells.len != 0) {
+                // Find a run of active cells. A chroma cell may be
+                // narrower than a vector when horizontally subsampled.
+                var i = x / cell_width;
+                if (cells[i].bypass) {
+                    x = @min(stop, (i + 1) * cell_width);
+                    continue;
+                }
+                i += 1;
+                while (i * cell_width < stop and !cells[i].bypass) i += 1;
+                limit = @min(stop, i * cell_width);
+            }
+            if (edge) {
+                const a, const b = switch (param.position) {
+                    0 => .{ rows.curr[x - 1 ..], rows.curr[x + 1 ..] },
+                    1 => .{ rows.prev[x..], rows.below[x..] },
+                    2 => .{ rows.prev[x - 1 ..], rows.below[x + 1 ..] },
+                    else => .{ rows.prev[x + 1 ..], rows.below[x - 1 ..] },
+                };
+                const first = x;
+                while (x + lanes <= limit) : (x += lanes) {
+                    const v = load(rows.curr, x);
+                    const index = sign(v - load(a, x - first)) + sign(v - load(b, x - first));
+                    const change = lookup(param, index, .{ -2, -1, 1, 2 });
+                    rows.dst[x..][0..lanes].* = simd.clip(lanes, v + change, max);
+                }
+            } else {
+                while (x + lanes <= limit) : (x += lanes) {
+                    const v = load(rows.curr, x);
+                    rows.dst[x..][0..lanes].* = simd.clip(lanes, v + bandBatch(param, v, depth), max);
+                }
+            }
+            while (x < limit) : (x += 1) rows.scalar(param, r, x, y, depth, max);
+        }
+    }
+};
+
+const lanes = simd.lanes;
+const V = @Vector(lanes, i32);
+
+inline fn load(row: []const u16, x: usize) V {
+    const samples: *align(2) const @Vector(lanes, u16) = @ptrCast(row[x..][0..lanes]);
+    return @intCast(samples.*);
+}
+
+inline fn lookup(param: Component, index: V, comptime classes: [4]i32) V {
+    var result: V = @splat(0);
+    inline for (classes, param.offsets) |class, offset| {
+        result = @select(i32, index == @as(V, @splat(class)), @as(V, @splat(offset)), result);
+    }
+    return result;
+}
+
+fn bandBatch(param: Component, v: V, depth: u32) V {
+    const band = v >> @splat(@intCast(depth - 5));
+    const index = (band - @as(V, @splat(param.position))) & @as(V, @splat(31));
+    return lookup(param, index, .{ 0, 1, 2, 3 });
+}
+
+inline fn sign(v: V) V {
+    return @min(@as(V, @splat(1)), @max(@as(V, @splat(-1)), v));
 }
 
 fn bandOffset(param: Component, v: u16, depth: u32) i16 {
@@ -183,4 +279,34 @@ test "SAO uses original neighbors and respects tile edges and bypass cells" {
     cells[1].bypass = false;
     f.sao(plane, .{ .x = 0, .right = 16, .y = 0, .bottom = 1 }, 1, 1, 0);
     try std.testing.expectEqual(11, pixels[15]);
+}
+
+test "SIMD SAO matches scalar bands and all edge directions across CTUs" {
+    var rng = std.Random.DefaultPrng.init(61);
+    const stride = 83;
+    var cells: [10 * 4]deblock.Cell = @splat(.{ .qp = 37, .bypass = false });
+    for (&cells, 0..) |*cell, i| cell.bypass = i % 7 == 3;
+    var params: [6][3]Component = undefined;
+    var scratch: [160]u16 = undefined;
+    for ([_]u32{ 8, 10, 12 }) |depth| for ([_]usize{ 1, 2, 2 }, [_]usize{ 1, 1, 2 }) |dx, dy| {
+        const w = 80 / dx;
+        const h = 32 / dy;
+        var input: [stride * 32]u16 = undefined;
+        for (&input) |*v| v.* = rng.random().int(u16) >> @intCast(16 - depth);
+        for (0..36) |mode| {
+            const param = Component{ .kind = if (mode < 32) .band else .edge, .position = @intCast(mode % 32), .offsets = .{ 127, 7, -13, -127 } };
+            @memset(&params, @splat(param));
+            params[1][1] = .{};
+            for ([_]bool{ false, true }) |grid| {
+                const f = State{ .cells = if (grid) &cells else cells[0..0], .stride = 10, .columns = 3, .size = 32, .params = &params, .rows = &scratch };
+                const r = Region{ .x = if (grid) 0 else 3, .y = 2, .right = w - 1, .bottom = h };
+                var results = [2]@TypeOf(input){ input, input };
+                inline for (&results, .{ false, true }) |*buf, vectorized| {
+                    const plane = Plane{ .width = w, .height = h, .stride = stride, .depth = depth, .samples = buf };
+                    f.saoRows(vectorized, plane, r, dx, dy, 1);
+                }
+                try std.testing.expectEqualSlices(u16, &results[0], &results[1]);
+            }
+        }
+    };
 }

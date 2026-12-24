@@ -384,6 +384,12 @@ The stream contains one picture. Use `heic.encode` above for a complete file.
 
 ### SIMD acceleration
 
+Deblocking processes four lines per edge with separate weak-filter
+rejection for each line. Vertical edges are filtered before horizontal
+edges. Sample-adaptive offset (SAO) filtering uses the original source
+rows for all four edge directions and handles band wraparound. Vector
+batches stop at bypass cells and tile boundaries.
+
 RGB and RGBA conversion uses integer vectors in both directions. The
 encoder keeps the weighted RGB sums unrounded through 4:2:2 and 4:2:0
 downsampling. The decoder retains four fractional bits through chroma
