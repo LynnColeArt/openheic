@@ -145,11 +145,27 @@ pub const Rate = struct {
     range: u16,
     shifts: u32 = 0,
 
+    // Rate trials visit the same probability states many times. Generate
+    // transitions from the arithmetic coder's update rule, indexed by
+    // the input bin and the packed 7-bit context.
+    const transitions = blk: {
+        @setEvalBranchQuota(10000);
+        var table: [2][128]Context = undefined;
+        for (&table, 0..) |*row, bit| {
+            for (row, 0..) |*next, i| {
+                next.* = @bitCast(@as(u7, @intCast(i)));
+                next.update(next.mps != (bit != 0));
+            }
+        }
+        break :blk table;
+    };
+
     pub fn decision(a: *Rate, c: *Context, value: bool) error{}!void {
         const lps = c.lpsRange(a.range);
         const rare = c.mps != value;
+        const index: u7 = @bitCast(c.*);
+        c.* = transitions[@intFromBool(value)][index];
         a.range = if (rare) lps else a.range - lps;
-        c.update(rare);
         const n = @clz(a.range) - 7;
         a.range <<= @intCast(n);
         a.shifts += n;
@@ -197,4 +213,15 @@ test "rate simulation tracks arithmetic normalization, pending bytes and context
         const bytes = stream.bytes.items.len + coder.followers + @as(usize, @intFromBool(coder.pending != null));
         try t.expectEqual(bytes * 8 + coder.width - 9, trial.shifts);
     }
+}
+
+test "trial transitions match every CABAC probability state and bin" {
+    for (0..128) |i| for ([_]bool{ false, true }) |bin| {
+        var ctx: Context = @bitCast(@as(u7, @intCast(i)));
+        var ref = ctx;
+        ref.update(ref.mps != bin);
+        var rate = Rate{ .range = 510 };
+        try rate.decision(&ctx, bin);
+        try std.testing.expectEqual(ref, ctx);
+    };
 }

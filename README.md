@@ -182,6 +182,12 @@ can stop a trial early when its accumulated cost cannot beat the best
 alternative and the relevant flags are final. Only the winning partition
 reaches the output stream.
 
+Within a coding-tree unit, full search reuses coefficients, reconstructed
+samples and distortion when the component, position, size, direction and
+entire prediction perimeter match. Each trial still computes its own
+CABAC rate. The cache uses about 280 KiB for color or 26 KiB for
+monochrome, independent of image dimensions.
+
 The mode search covers every legal pair for the encoder’s 2N×2N
 prediction units. Tree decisions are local. Each child commits its best
 partition before the next child is evaluated, so this does not enumerate

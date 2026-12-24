@@ -47,6 +47,63 @@ const Region = struct {
     }
 };
 
+// Within a CTU, position and size identify the source samples. A block
+// can be reused across mode pairs only if its direction and the entire
+// prediction perimeter also match. Never cache the CABAC state or rate.
+const BlockCache = struct {
+    // One 32x32 raster of disjoint blocks per size. The two reference
+    // edges need at most 4*n samples, which fit in n*n for n >= 4.
+    const Entry = struct {
+        sse: u64,
+        corner: u16,
+        coded: bool,
+    };
+    modes: [85]u8,
+    entries: [85]Entry,
+    edges: [4096]u16,
+    samples: [4096]u16,
+    levels: [4096]i16,
+
+    fn reset(cache: *BlockCache) void {
+        @memset(&cache.modes, 255);
+    }
+
+    fn evaluate(cache: *BlockCache, w: *Window, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
+        const p = w.rec;
+        const v = 1 + y % (32 / w.dy);
+        const log: u5 = @intCast(@ctz(n));
+        const side = @as(usize, 32) >> log;
+        const pos = ((y % 32) >> log) * side + ((x % 32) >> log);
+        const id = (side * side - 1) / 3 + pos;
+        const off = (@as(usize, log) - 2) * 1024 + pos * n * n;
+        const entry = &cache.entries[id];
+        const corner = if (x == 0) predict.unavailable else p.row(v - 1)[x - 1];
+        const top = p.row(v - 1)[x..][0..@min(2 * n, p.width - x)];
+        const left = cache.edges[off + 2 * n ..][0..if (x == 0) 0 else @min(2 * n, p.height - v)];
+        const above = cache.edges[off..][0..top.len];
+        const samples = cache.samples[off..][0 .. n * n];
+        const levels = cache.levels[off..][0 .. n * n];
+        if (cache.modes[id] == mode and entry.corner == corner and std.mem.eql(u16, above, top)) {
+            for (left, 0..) |value, j| {
+                if (value != p.row(v + j)[x - 1]) break;
+            } else {
+                coded.* = entry.coded;
+                if (entry.coded) @memcpy(coeff, levels);
+                for (0..n) |j| @memcpy(p.row(v + j)[x..][0..n], samples[j * n ..][0..n]);
+                return entry.sse;
+            }
+        }
+        const sse = w.compute(x, y, n, mode, luma, coeff, coded);
+        cache.modes[id] = mode;
+        entry.* = .{ .corner = corner, .sse = sse, .coded = coded.* };
+        @memcpy(above, top);
+        for (left, 0..) |*value, j| value.* = p.row(v + j)[x - 1];
+        if (coded.*) @memcpy(levels, coeff);
+        for (0..n) |j| @memcpy(samples[j * n ..][0..n], p.row(v + j)[x..][0..n]);
+        return sse;
+    }
+};
+
 // Each component retains the preceding row of boundary samples plus
 // one CTU row. Unvisited positions, including the right and lower
 // extensions of a prediction perimeter, use the decoder's sentinel.
@@ -56,6 +113,7 @@ const Window = struct {
     dx: usize,
     dy: usize,
     qp: ?u32,
+    cache: []BlockCache = &.{},
 
     fn beginRow(w: *Window, first: bool) void {
         const row = w.rec.row(0);
@@ -71,6 +129,20 @@ const Window = struct {
     }
 
     fn block(w: *Window, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
+        if (w.cache.len == 0) return w.compute(x, y, n, mode, luma, coeff, coded);
+        // Luma directions run consecutively. Keep the four recurring
+        // explicit chroma directions separate from other derived modes.
+        const slot: usize = if (luma) 0 else switch (mode) {
+            0 => 0,
+            1 => 1,
+            10 => 2,
+            26 => 3,
+            else => 4,
+        };
+        return w.cache[slot].evaluate(w, x, y, n, mode, luma, coeff, coded);
+    }
+
+    fn compute(w: *Window, x: usize, y: usize, n: usize, mode: u8, luma: bool, coeff: []i16, coded: *bool) u64 {
         const p = w.rec;
         const v = 1 + y % (32 / w.dy);
         predict.reconstruct(p, .{ .left = 0, .top = 0, .right = p.width, .bottom = p.height }, x, v, n, mode, luma, w.dx == 1, false, null);
@@ -251,6 +323,16 @@ const Search = struct {
 
     fn components(s: *Search) []Window {
         return s.planes[0..if (s.fmt == 0) @as(usize, 1) else 3];
+    }
+
+    fn attachCaches(s: *Search, allocator: std.mem.Allocator) ![]BlockCache {
+        const caches = try allocator.alloc(BlockCache, if (s.fmt == 0) 1 else 1 + 2 * 5);
+        s.planes[0].cache = caches[0..1];
+        if (s.fmt != 0) {
+            s.planes[1].cache = caches[1..6];
+            s.planes[2].cache = caches[6..11];
+        }
+        return caches;
     }
 
     fn clear(s: *Search, r: Region) void {
@@ -448,6 +530,8 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
             } else null,
         };
     }
+    const caches = try search.attachCaches(stream.allocator);
+    defer stream.allocator.free(caches);
     // Split context crosses CTU rows. The luma MPM above a CTU is DC.
     var above: [8192]u8 = @splat(0);
     var y: usize = 0;
@@ -457,6 +541,7 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
         var x: usize = 0;
         while (x < l.width) : (x += 32) {
             const r = Region{ .x = x, .y = y, .size = 32 };
+            for (caches) |*cache| cache.reset();
             const top = above[x / 8 ..][0..4];
             var state = State{ .trial = .{ .a = .{ .range = a.range }, .c = c }, .left = left, .top = .{ .depths = top.* } };
             try search.tree(&state, r);
@@ -630,7 +715,12 @@ test "bounded mode search agrees with exhaustive 8x8 syntax and reconstruction" 
         }
         const start = Trial{ .a = .{ .range = 377 }, .c = Contexts.init(26) };
         var state = State{ .trial = start };
+        const caches = try s.attachCaches(std.testing.allocator);
+        defer std.testing.allocator.free(caches);
+        for (caches) |*cache| cache.reset();
         const winner = try s.choose(r, &state);
+        // The exhaustive oracle must recompute every prediction.
+        for (s.components()) |*w| w.cache = &.{};
         var best: u64 = std.math.maxInt(u64);
         var expected: Unit = undefined;
         const count: usize = if (fmt == 0) 1 else 5;
@@ -649,5 +739,37 @@ test "bounded mode search agrees with exhaustive 8x8 syntax and reconstruction" 
         };
         try std.testing.expectEqual(best, state.trial.cost(s.lambda));
         try std.testing.expectEqualDeep(expected, winner);
+    }
+}
+
+test "block reuse checks both extended edges and the corner" {
+    var fixture = TestBlock{};
+    var s = fixture.init(16, 0);
+    const w = &s.planes[0];
+    const caches = try s.attachCaches(std.testing.allocator);
+    defer std.testing.allocator.free(caches);
+    @memset(w.rec.samples, 128);
+    @memset(w.src.samples, 128);
+    // The block starts at (4,4). Direction 34 spans the top-right
+    // extension, 2 spans the bottom-left, and 18 uses the corner.
+    for ([_]u8{ 34, 2, 18 }, [_]usize{ 4, 12, 4 }, [_]usize{ 11, 3, 3 }) |mode, y, x| {
+        caches[0].reset();
+        const edge = &w.rec.row(y)[x];
+        var coeff: [16]i16 = undefined;
+        var coded: bool = undefined;
+        _ = w.block(4, 4, 4, mode, true, &coeff, &coded);
+        try std.testing.expect(!coded);
+        edge.* = 248;
+        const distortion = w.block(4, 4, 4, mode, true, &coeff, &coded);
+        try std.testing.expect(coded);
+        const original = coeff;
+        @memset(&coeff, 0);
+        const pixel = &w.rec.row(5)[4];
+        const expected = pixel.*;
+        pixel.* = predict.unavailable;
+        try std.testing.expectEqual(distortion, w.block(4, 4, 4, mode, true, &coeff, &coded));
+        try std.testing.expectEqualSlices(i16, &original, &coeff);
+        try std.testing.expectEqual(expected, pixel.*);
+        edge.* = 128;
     }
 }
