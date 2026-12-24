@@ -417,3 +417,46 @@ seven threads, the median gap increased from 4.8% to 6.3%, even though
 the P90 gap fell. Affinity cannot eliminate delays from other workloads.
 Check the CPU topology before choosing masks. Two hardware threads on
 one physical core need not perform like two separate cores.
+
+## In-library CPU placement
+
+Use the current benchmark driver and library. With `--affinity`, the
+two processes start with the same allowed CPU set. Omit `--cpus` to
+inherit the launching process's set, or supply two identical masks.
+Select two or three policies for comparison.
+
+- `inherit` leaves affinity unset.
+- `cores_first` pins both encoders independently over the same cores.
+  They can compete for the same CPU, particularly at low thread limits.
+- `split_shared` gives each encoder one of two disjoint core groups and
+  lets Linux place its threads within the group.
+- `split_cores_first` also assigns disjoint groups, then pins the caller
+  and helpers to individual CPUs, filling distinct cores first.
+
+For example, these masks cover four physical cores and their eight
+logical CPUs on the test machine. Check your own CPU numbering first.
+
+```sh
+python3 tools/compete.py photo.heic ./bench --rounds 6 --threads 0 4 \
+  --cpus 0-3,6-9 0-3,6-9 --affinity inherit split_shared split_cores_first
+```
+
+With the same pug crop, syscall tracing confirmed that the first pinned
+partition used CPUs 0, 2, 6 and 8 and the second used 1, 3, 7 and 9
+with four requested threads. Both callers regained their original masks.
+The default made no affinity changes. All 72 timed HEICs matched serial
+output.
+
+| Threads | Policy | Median gap | Pair P90 ms | Images/s |
+|---|---|---:|---:|---:|
+| Auto | inherit | 3.2% | 577 | 5.49 |
+| Auto | split_shared | 8.6% | 388 | 6.06 |
+| Auto | split_cores_first | 4.8% | 426 | 5.26 |
+| 4 | inherit | 3.3% | 396 | 6.00 |
+| 4 | split_shared | 15.3% | 479 | 5.69 |
+| 4 | split_cores_first | 11.5% | 400 | 6.50 |
+
+In this short shared-host run the fastest policy depended on the
+thread limit. Inherited placement had the lowest median gap at both
+limits. With six rounds, nearest-rank P90 is the maximum. Treat these
+numbers as a placement example, not a universal recommendation.

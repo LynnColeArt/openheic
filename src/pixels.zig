@@ -20,6 +20,8 @@ pub const Options = struct {
     search: hevc.Search = .fast,
     /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
+    /// Optional Linux CPU placement for full search, including auxiliary layers.
+    affinity: ?hevc.CpuAffinity = null,
     compression: hevc.Compression = .lossless,
     chroma_qp_offset: i8 = 0,
     chroma: Chroma = .rgb,
@@ -264,6 +266,7 @@ pub fn encodePixels(a: std.mem.Allocator, input: Pixels, opts: Options) ![]u8 {
         .color = c,
         .search = opts.search,
         .threads = opts.threads,
+        .affinity = opts.affinity,
         .compression = opts.compression,
         .chroma_qp_offset = opts.chroma_qp_offset,
         .tile_size = opts.tile_size,

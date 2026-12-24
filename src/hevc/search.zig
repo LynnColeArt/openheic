@@ -1,6 +1,7 @@
 //! Exhaustive intra directions and adaptive coding and transform trees.
 //! Trial coding copies CABAC models and interval width, never output bytes.
 const std = @import("std");
+const affinity = @import("affinity.zig");
 const builtin = @import("builtin");
 const residual = @import("residual.zig");
 const enc = @import("encode.zig");
@@ -829,7 +830,19 @@ const Worker = struct {
     caches: []BlockCache = undefined,
     rows: [3][96 * 33]u16 = undefined,
 
-    fn run(w: *Worker, pool: *Pool) void {
+    // Startup finishes before the first job, so the completion event
+    // can also acknowledge a requested binding without another barrier.
+    pin_failed: bool = false,
+
+    fn run(w: *Worker, pool: *Pool, cpu: ?u16) void {
+        if (cpu) |id| {
+            affinity.pin(id) catch {
+                w.pin_failed = true;
+                w.done.set(pool.io);
+                return;
+            };
+            w.done.set(pool.io);
+        }
         while (pool.claim()) |slot| {
             // A worker may arrive after all 35 directions were claimed.
             const job = pool.job;
@@ -877,7 +890,7 @@ const Worker = struct {
         return local;
     }
 
-    fn start(w: *Worker, pool: *Pool, allocator: std.mem.Allocator) !bool {
+    fn start(w: *Worker, pool: *Pool, allocator: std.mem.Allocator, cpu: ?u16) !bool {
         if (builtin.single_threaded) return false;
         const parent = pool.parent;
         w.* = .{ .search = .{ .fmt = parent.fmt, .height = parent.height, .lambda = parent.lambda } };
@@ -887,7 +900,7 @@ const Worker = struct {
             dst.rec.stride = 96;
         }
         w.caches = try w.search.attachCaches(allocator);
-        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{ w, pool }) catch {
+        w.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{ w, pool, cpu }) catch {
             allocator.free(w.caches);
             return false;
         };
@@ -902,15 +915,26 @@ fn threadLimit(side: usize, fmt: u32) usize {
     return 35;
 }
 
-fn threadCount(requested: u8, layout: enc.Layout) usize {
+fn threadCount(requested: u8, layout: enc.Layout, plan: ?*const affinity.Plan) usize {
     if (builtin.single_threaded) return 1;
     const limit = threadLimit(@min(layout.width, layout.height), layout.format);
-    if (requested != 0) return @min(limit, requested);
+    if (requested != 0) return @min(limit, requested, if (plan) |p| p.group.count() else limit);
     if (layout.width * layout.height < 32 * 32) return 1;
-    return @min(limit, 7, std.Thread.getCpuCount() catch 1);
+    return @min(limit, 7, if (plan) |p| p.automatic else std.Thread.getCpuCount() catch 1);
 }
 
-pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8) !void {
+pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8, plan: ?*const affinity.Plan) !void {
+    const placement = plan orelse return encodePicture(stream, pic, l, qp, offset, threads, null);
+    const original = try affinity.current();
+    if (!placement.group.subsetOf(original)) return error.CpuNotAllowed;
+    // Capture errors until all workers have joined and the original mask
+    // has been restored, including on partial startup and allocation failure.
+    const result = encodePicture(stream, pic, l, qp, offset, threads, placement);
+    try affinity.restore(original);
+    return result;
+}
+
+fn encodePicture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, offset: i32, threads: u8, plan: ?*const affinity.Plan) !void {
     var a = write.Arithmetic{ .stream = stream };
     var c = Contexts.init(qp orelse 26);
     var search = Search{ .height = l.height, .fmt = l.format, .lambda = multiplier(qp, pic.y.depth) };
@@ -946,13 +970,28 @@ pub fn picture(stream: *write.Stream, pic: Picture, l: enc.Layout, qp: ?i32, off
     // Use the threaded backend only for futex waits and wakes. No I/O
     // pool, signal handler installation or shared allocator is required.
     var events: std.Io.Threaded = .init_single_threaded;
-    const workers = try stream.allocator.alloc(Worker, threadCount(threads, l) - 1);
+    const workers = try stream.allocator.alloc(Worker, threadCount(threads, l, plan) - 1);
     defer stream.allocator.free(workers);
     var pool = Pool{ .parent = &search, .io = events.io() };
     defer pool.stop(stream.allocator);
+    // Shared masks are inherited at spawn. In pinned mode each worker
+    // binds itself, leaving the caller free to start the remaining workers.
+    const pinned = plan != null and plan.?.pinned;
+    if (plan) |p| if (!p.pinned) try affinity.bind(p.group);
     for (workers, 0..) |*worker, i| {
-        if (!try worker.start(&pool, stream.allocator)) break;
+        const cpu = if (pinned) plan.?.pins[i + 1] else null;
+        if (!try worker.start(&pool, stream.allocator, cpu)) break;
         pool.workers = workers[0 .. i + 1];
+    }
+    if (pinned) {
+        // Let all workers bind concurrently. No result slot may be used
+        // until every startup notification has been consumed.
+        try affinity.pin(plan.?.pins[0]);
+        for (pool.workers) |*worker| {
+            worker.done.waitUncancelable(pool.io);
+            worker.done.reset();
+            if (worker.pin_failed) return error.AffinityUnavailable;
+        }
     }
     if (pool.workers.len != 0) {
         pool.initSchedules();

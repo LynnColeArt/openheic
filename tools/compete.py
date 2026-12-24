@@ -51,26 +51,43 @@ def report(threads, label, rows, baseline):
           f"{rate:.3f} images/s paired speedup {speedup:.3f}x")
 
 
+def worker_command(binary, image, crop, mask, placement, index):
+    cmd = ["taskset", "-c", mask] if mask else []
+    cmd.extend([binary, image, "worker", "1", str(crop)])
+    if placement != "inherit":
+        split = placement.startswith("split_")
+        cmd.extend([placement.removeprefix("split_"), str(index if split else 0), "2" if split else "1"])
+    return cmd
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
     parser.add_argument("binaries", nargs="+", help="benchmark builds, baseline first")
     parser.add_argument("--cpus", nargs=2, action="append", metavar=("FIRST", "SECOND"),
                         help="taskset masks (default 0-3 0,1). Repeat to compare placements of one build.")
+    parser.add_argument("--affinity", nargs="+",
+                        choices=["inherit", "cores_first", "split_shared", "split_cores_first"],
+                        help="compare library policies on one build and a common CPU set")
     parser.add_argument("--threads", nargs="+", type=int, default=[4, 7],
                         help="distinct encoder thread limits, 0 selects automatically")
     parser.add_argument("--crop", type=int, default=160)
     parser.add_argument("--rounds", type=int, default=6)
     args = parser.parse_args()
     masks = args.cpus or [["0-3", "0,1"]]
-    if len(masks) == 1:
-        cases = {b: (b, masks[0]) for b in args.binaries}
+    if args.affinity:
+        masks = args.cpus or [[None, None]]
+        if len(args.binaries) != 1 or len(masks) != 1 or masks[0][0] != masks[0][1]:
+            parser.error("--affinity requires one binary and identical CPU masks")
+        cases = {p: (args.binaries[0], masks[0], p) for p in args.affinity}
+    elif len(masks) == 1:
+        cases = {b: (b, masks[0], "inherit") for b in args.binaries}
     elif len(args.binaries) == 1:
-        cases = {"/".join(m): (args.binaries[0], m) for m in masks}
+        cases = {"/".join(m): (args.binaries[0], m, "inherit") for m in masks}
     else:
         parser.error("compare either builds or CPU placements in a single run")
-    if not 2 <= len(cases) <= 3 or len(cases) != max(len(args.binaries), len(masks)):
-        parser.error("supply two or three distinct builds or CPU placements")
+    if not 2 <= len(cases) <= 3 or len(cases) != max(len(args.binaries), len(masks), len(args.affinity or [])):
+        parser.error("supply two or three distinct builds, CPU placements or policies")
     if args.rounds < 1:
         parser.error("rounds must be positive")
 
@@ -82,13 +99,13 @@ def main():
     with ExitStack() as stack:
         pairs = {}
         reference = None
-        for label, (binary, cpus) in cases.items():
+        for label, (binary, cpus, placement) in cases.items():
             pairs[label] = [
                 stack.enter_context(subprocess.Popen(
-                    ["taskset", "-c", mask, binary, args.image, "worker", "1", str(args.crop)],
+                    worker_command(binary, args.image, args.crop, mask, placement, index),
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 ))
-                for mask in cpus
+                for index, mask in enumerate(cpus)
             ]
             reference, _ = run_pair(pairs[label], 1, reference)
 

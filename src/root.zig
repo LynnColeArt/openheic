@@ -12,6 +12,7 @@ pub const DepthImage = writer.DepthImage;
 pub const TileSize = writer.TileSize;
 pub const depth = @import("depth.zig");
 pub const hevc = @import("hevc.zig");
+pub const CpuAffinity = hevc.CpuAffinity;
 pub const Search = hevc.Search;
 pub const Compression = hevc.Compression;
 const std = @import("std");

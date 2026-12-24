@@ -202,3 +202,45 @@ test "parallel RGBA grid matches serial output with whole CTUs of edge padding" 
     defer a.free(parallel);
     try t.expectEqualSlices(u8, serial, parallel);
 }
+
+test "optional affinity preserves full-search RGBA grid, alpha, depth and caller mask" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const affinity = @import("hevc/affinity.zig");
+    const original = affinity.current() catch return error.SkipZigTest;
+    affinity.bind(original) catch return error.SkipZigTest;
+    defer affinity.bind(original) catch unreachable;
+    var cpus: [4]u16 = undefined;
+    var it = original.iterator(.{});
+    const n = @min(original.count(), cpus.len);
+    for (cpus[0..n]) |*cpu| cpu.* = @intCast(it.next().?);
+    var data: [32 * 16 * 4]u8 = undefined;
+    for (&data, 0..) |*v, i| v.* = @truncate(73 * i + i / 17);
+    var codes: [16 * 16]u16 = undefined;
+    for (&codes, 0..) |*v, i| v.* = @intCast(i);
+    const pixels = h.Pixels{ .width = 32, .height = 16, .format = .rgba8, .pixels = &data };
+    var opts = h.PixelEncodeOptions{
+        .search = .full,
+        .threads = 1,
+        .tile_size = .{ .width = 16, .height = 16 },
+        .chroma = .yuv420,
+        .compression = .{ .qp = 26 },
+        .depth = .{ .plane = .{ .samples = &codes, .width = 16, .height = 16, .stride = 16, .depth = 8 } },
+    };
+    const serial = try h.encodePixels(a, pixels, opts);
+    defer a.free(serial);
+    opts.threads = 7;
+    for ([_]h.CpuAffinity{
+        .{ .placement = .shared, .cpus = cpus[0..1] },
+        .{ .placement = .shared, .cpus = cpus[0..n] },
+        .{ .cpus = cpus[0..n] },
+    }) |setting| {
+        opts.affinity = setting;
+        const encoded = h.encodePixels(a, pixels, opts) catch |err| switch (err) {
+            error.TopologyUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
+        defer a.free(encoded);
+        try t.expect(original.eql(try affinity.current()));
+        try t.expectEqualSlices(u8, serial, encoded);
+    }
+}

@@ -249,13 +249,61 @@ The default fast search stays serial.
   directions. Single-threaded builds always run serially. If the OS
   cannot start a worker, encoding continues with the threads available.
 
-For two comparable full-search jobs on Linux, start with equal CPU
-access for both processes. For example, on a host where CPUs 0–3 are
-four distinct available cores, launch both jobs with `taskset -c 0-3`.
-Also try separate pairs (`0,1` and `2,3`) if the jobs run continuously.
-The library leaves CPU affinity to the application. Use the
-[paired latency benchmark](tools/benchmarks.md#fairness-between-encoders)
-to check the trade-off on your hardware.
+### Optional CPU placement on Linux
+
+By default, `.affinity = null` leaves CPU placement to the OS. The
+`.fast` search ignores affinity. For two competing full-search encoders
+with the same allowed CPUs, give each a different partition index.
+
+```zig
+const options = heic.PixelEncodeOptions{
+    .search = .full,
+    .affinity = .{
+        .placement = .cores_first,
+        .partitions = 2,
+        .partition = 0, // Use 1 for the other encoder.
+    },
+};
+const bytes = try heic.encodePixels(allocator, input, options);
+defer allocator.free(bytes);
+```
+
+The same `heic.CpuAffinity` option works with `encode` and
+`hevc.encodeIntra`. It covers the caller and helpers during full search
+for each tile, including alpha and depth. OpenHEIC restores the caller's
+mask after each search, including error exits.
+
+- `.cores_first` (the default inside `.affinity = .{}`) pins each participant
+  to a distinct logical CPU. Automatic sizing uses up to one thread per
+  physical core. An explicit higher limit can use SMT siblings after
+  every selected core has a thread.
+- `.shared` lets Linux schedule the caller and helpers anywhere in the
+  selected set. For example, `.affinity = .{ .placement = .shared,
+  .cpus = &.{ 2, 4, 6 } }` restricts search to those logical CPUs. Both
+  modes cap threads at the number of selected logical CPUs.
+- `.cpus` defaults to the caller's allowed CPUs. An explicit list is a
+  set, with no duplicates, and must be a nonempty subset of that mask.
+  Linux CPU IDs 0–1023 are supported.
+- `.partitions` defaults to 1. Cores are ordered by their first allowed
+  CPU and assigned round-robin to zero-based partitions. All selected
+  siblings of a core stay together. Use identical CPU sets and partition
+  counts across jobs. The application assigns the indices and there is
+  no global reservation of cores.
+
+Core-first placement and partitioning read Linux sysfs
+`topology/thread_siblings_list` once per selected CPU per layer.
+Shared placement with a single partition needs no topology files.
+Explicit requests fail on unsupported systems (`UnsupportedAffinity`),
+invalid sets or partitions (`InvalidAffinity`, `CpuNotAllowed`), unavailable
+topology (`TopologyUnavailable`) or failed OS affinity operations
+(`AffinityUnavailable`). If Linux cannot restore the original mask,
+`AffinityRestoreFailed` takes precedence over the encode error.
+
+Use the [paired benchmark](tools/benchmarks.md#in-library-cpu-placement)
+to compare placements on your workload. Pinning can increase latency
+when a selected core is busy.
+
+### Adaptive worker scheduling
 
 Each thread claims the next luma direction and evaluates all of its
 chroma choices together. For 8×8 coding units the encoder uses at most

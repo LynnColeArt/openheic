@@ -332,3 +332,23 @@ fn workerAllocations(a: std.mem.Allocator) !void {
 test "joint search joins workers on partial startup and output allocation failures" {
     try t.checkAllAllocationFailures(t.allocator, workerAllocations, .{});
 }
+
+fn affinityAllocations(a: std.mem.Allocator, ids: []const u16) !void {
+    const affinity = @import("hevc/affinity.zig");
+    const before = try affinity.current();
+    var data: [19 * 16]u16 = @splat(128);
+    const pic = h.Picture{ .y = plane(&data, 16, 16, 8), .cb = null, .cr = null };
+    const result = h.encodeLossless(a, pic, .{ .search = .full, .threads = 2, .affinity = .{ .cpus = ids, .placement = .shared } });
+    try t.expect(before.eql(try affinity.current()));
+    a.free(try result);
+}
+
+test "affinity is restored after allocation failure during pool startup and coding" {
+    const affinity = @import("hevc/affinity.zig");
+    const original = affinity.current() catch return error.SkipZigTest;
+    affinity.bind(original) catch return error.SkipZigTest;
+    defer affinity.bind(original) catch unreachable;
+    var it = original.iterator(.{});
+    const ids = [_]u16{ @intCast(it.next().?), @intCast(it.next() orelse return error.SkipZigTest) };
+    try t.checkAllAllocationFailures(t.allocator, affinityAllocations, .{@as([]const u16, &ids)});
+}

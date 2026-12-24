@@ -1,5 +1,6 @@
 //! Single-IDR HEVC with fixed or adaptive coding and transform trees.
 //! Lossless uses transquant bypass. Lossy prediction uses decoded neighbors.
+const affinity = @import("affinity.zig");
 const simd = @import("simd.zig");
 const transform = @import("transform.zig");
 const std = @import("std");
@@ -31,6 +32,8 @@ pub const Options = struct {
     search: Search = .fast,
     /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
+    /// Optional Linux CPU placement for full search, including auxiliary layers.
+    affinity: ?affinity.CpuAffinity = null,
     compression: Compression = .lossless,
     /// Applied to both chroma planes before HEVC chroma QP mapping.
     chroma_qp_offset: i8 = 0,
@@ -433,6 +436,7 @@ const Encoder = struct {
 pub const Tiles = struct {
     pic: Picture,
     options: Options,
+    placement: ?affinity.Plan,
     quant: Quantization,
     coded: Layout,
     width: u32,
@@ -450,6 +454,7 @@ pub const Tiles = struct {
         return .{
             .pic = pic,
             .options = options,
+            .placement = if (options.search == .full and options.affinity != null) try affinity.Plan.init(options.affinity.?) else null,
             .quant = quant,
             .coded = l,
             .width = @intCast(w),
@@ -500,7 +505,7 @@ pub const Tiles = struct {
         };
         try sliceHeader(s);
         const qp = t.quant.qp;
-        if (t.options.search == .full) return @import("search.zig").picture(s, pic, l, qp, t.quant.offset, t.options.threads);
+        if (t.options.search == .full) return @import("search.zig").picture(s, pic, l, qp, t.quant.offset, t.options.threads, if (t.placement) |*plan| plan else null);
         var e = Encoder{ .a = .{ .stream = s }, .c = cabac.IntraContexts.init(qp orelse 26), .pic = pic, .layout = l };
         const yn: usize = 17 * l.width;
         const cn = if (l.format == 0) 0 else yn / l.dx;

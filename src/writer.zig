@@ -23,6 +23,8 @@ pub const Options = struct {
     search: hevc.Search = .fast,
     /// Maximum full search threads including the caller. 0 selects automatically, 1 runs serially.
     threads: u8 = 0,
+    /// Optional Linux CPU placement for full search, including auxiliary layers.
+    affinity: ?hevc.CpuAffinity = null,
     compression: hevc.Compression = .lossless,
     chroma_qp_offset: i8 = 0,
     color: Color = .{ .full_range = true },
@@ -250,12 +252,14 @@ pub fn encodeCanvas(a: Allocator, primary: hevc.Picture, opts: Options, canvas: 
         .chroma_location = opts.color.chroma_location,
         .search = opts.search,
         .threads = opts.threads,
+        .affinity = opts.affinity,
         .compression = opts.compression,
         .chroma_qp_offset = opts.chroma_qp_offset,
     }, canvas);
-    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, .{ .search = opts.search, .threads = opts.threads }, null);
+    const auxiliary = hevc.EncodeOptions{ .search = opts.search, .threads = opts.threads, .affinity = opts.affinity };
+    if (opts.alpha) |y| try p.encodeLayer(.alpha, mono(y), opts.tile_size, auxiliary, null);
     if (opts.depth) |d| {
-        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, .{ .search = opts.search, .threads = opts.threads }, null);
+        try p.encodeLayer(.depth, mono(d.plane), d.tile_size, auxiliary, null);
         return p.finish(opts.color, opts.icc_profile, d.representation, d.xmp);
     }
     return p.finish(opts.color, opts.icc_profile, null, null);

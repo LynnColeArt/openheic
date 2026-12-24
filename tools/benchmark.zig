@@ -33,14 +33,14 @@ fn decode(io: std.Io, bytes: []const u8, times: []u64, input: ?heic.Pixels, exac
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 3 or args.len > 6) {
+    if (args.len < 3 or (args.len > 6 and args.len != 8)) {
         std.debug.print("Usage: {s} image.heic decode|rgb|lossless|fast|full|worker [odd_runs] [crop_side_or_0] [threads]\n", .{args[0]});
         return error.InvalidArguments;
     }
     const mode = std.meta.stringToEnum(Mode, args[2]) orelse return error.InvalidMode;
     const runs = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 5;
     const crop = if (args.len > 4) try std.fmt.parseInt(usize, args[4], 10) else 0;
-    const threads = if (args.len > 5) try std.fmt.parseInt(u8, args[5], 10) else 0;
+    const threads = if (args.len == 6) try std.fmt.parseInt(u8, args[5], 10) else 0;
     if (runs % 2 == 0 or (mode == .decode and crop != 0) or (mode != .full and mode != .decode and threads != 0)) return error.InvalidArguments;
     const times = try a.alloc(u64, runs);
     defer a.free(times);
@@ -55,12 +55,21 @@ pub fn main(init: std.process.Init) !void {
     const h = if (crop == 0) src.height else crop;
     const offset = (src.height - h) / 2 * src.stride + (src.width - w) / 2 * 3;
     const input = heic.Pixels{ .pixels = src.pixels[offset..], .width = w, .height = h, .stride = src.stride };
-    const options = heic.PixelEncodeOptions{
+    var options = heic.PixelEncodeOptions{
         .chroma = if (mode == .rgb) .rgb else .yuv420,
         .compression = if (mode == .rgb or mode == .lossless) .lossless else .{ .qp = 26 },
         .search = if (mode == .full or mode == .worker) .full else .fast,
         .threads = threads,
     };
+    if (args.len == 8) {
+        // Keep the driver usable with revisions predating affinity support.
+        if (mode != .worker or !@hasDecl(heic, "CpuAffinity")) return error.InvalidArguments;
+        var setting = heic.CpuAffinity{};
+        setting.placement = std.meta.stringToEnum(@TypeOf(setting.placement), args[5]) orelse return error.InvalidPlacement;
+        setting.partition = try std.fmt.parseInt(u16, args[6], 10);
+        setting.partitions = try std.fmt.parseInt(u16, args[7], 10);
+        options.affinity = setting;
+    }
     if (mode == .worker) return worker(init.io, input, options);
     const reference = try heic.encodePixels(a, input, options);
     defer a.free(reference);
