@@ -15,6 +15,22 @@ pub const Representation = struct {
     model_len: u6 = 0,
     model: [63]u16 = @splat(0),
 
+    /// Construct a type 3 representation. Encoding checks the curve
+    /// against the actual sample precision of the auxiliary picture.
+    pub fn initNonlinear(d_min: f64, d_max: f64, deviations: []const u16) !Representation {
+        if (!std.math.isFinite(d_min) or !std.math.isFinite(d_max) or d_min >= d_max or
+            deviations.len == 0 or deviations.len > 63) return error.InvalidCalibration;
+        var r = Representation{
+            .kind = .nonlinear,
+            .d_min = d_min,
+            .d_max = d_max,
+            .reference_view = 0,
+            .model_len = @intCast(deviations.len),
+        };
+        @memcpy(r.model[0..deviations.len], deviations);
+        return r;
+    }
+
     /// Prepare the H.274 §8.22.2 transfer curve once per depth image.
     pub fn linearizer(r: *const Representation, bits: u32) !Linearizer {
         if (bits == 0 or bits > 16) return error.InvalidBitDepth;
@@ -149,4 +165,78 @@ pub fn parse(subtype: []const u8) !?Representation {
         }
     }
     return result;
+}
+
+const Stream = @import("hevc/write.zig").Stream;
+
+// H.274 depth_rep_info_element. Exponent zero has no implicit leading
+// one. Round once at 32 fractional bits and strip redundant low zeros.
+fn putNumber(s: *Stream, value: f64) !f64 {
+    if (!std.math.isFinite(value)) return error.InvalidCalibration;
+    const v = @abs(value);
+    const parts = std.math.frexp(v);
+    var e: i32 = if (v == 0) 0 else @max(0, parts.exponent + 30);
+    const fraction = if (e == 0) std.math.ldexp(v, 30) else parts.significand * 2 - 1;
+    var m: u64 = @intFromFloat(@round(fraction * 0x1p32));
+    if (m == 1 << 32) {
+        m = 0;
+        e += 1;
+    }
+    if (e >= 127 or (e == 0 and m == 0 and v != 0)) return error.InvalidCalibration;
+    const zeros: u5 = @intCast(@min(@ctz(m), 31));
+    const n: u6 = 32 - @as(u6, zeros);
+    try s.flag(value < 0);
+    try s.bits(@intCast(e), 7);
+    try s.bits(n - 1, 5);
+    try s.bits(@intCast(m >> zeros), n);
+    const f = @as(f64, @floatFromInt(m)) * 0x1p-32;
+    const result = if (e == 0) std.math.ldexp(f, -30) else std.math.ldexp(1 + f, e - 31);
+    return if (value < 0) -result else result;
+}
+
+fn writePayload(s: *Stream, r: *const Representation, bits: u32) !void {
+    if (r.kind == .nonlinear) {
+        _ = try r.linearizer(bits);
+    } else if (r.model_len != 0) return error.InvalidCalibration;
+    const fields = [_]?f64{ r.z_near, r.z_far, r.d_min, r.d_max };
+    for (fields) |field| try s.flag(field != null);
+    try s.ue(@intFromEnum(r.kind));
+    if (r.d_min != null or r.d_max != null) {
+        const view = r.reference_view orelse 0;
+        if (view > 1023) return error.InvalidCalibration;
+        try s.ue(view);
+    } else if (r.reference_view != null) return error.InvalidCalibration;
+
+    var rounded = fields;
+    for (&rounded) |*field| {
+        if (field.*) |value| field.* = try putNumber(s, value);
+    }
+    // Reject ranges that collapse at the precision of the wire format.
+    if (rounded[0] != null and rounded[1] != null and rounded[0].? >= rounded[1].?) return error.InvalidCalibration;
+    if (rounded[2] != null and rounded[3] != null and rounded[2].? >= rounded[3].?) return error.InvalidCalibration;
+    if (r.kind == .nonlinear) {
+        try s.ue(r.model_len - 1);
+        for (r.model[0..r.model_len]) |dev| try s.ue(dev);
+    }
+    if (s.used != 0) try s.alignOne();
+}
+
+/// HEVC prefix SEI including the NAL header, without Annex B framing.
+pub fn writeNal(a: std.mem.Allocator, r: *const Representation, bits: u32) ![]u8 {
+    // At most 63 33-bit deviations, four 45-bit numbers and 47 header bits.
+    var scratch: [320]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var raw = Stream{ .allocator = fixed.allocator(), .escape = false };
+    try raw.bytes.ensureTotalCapacityPrecise(raw.allocator, scratch.len);
+    try writePayload(&raw, r, bits);
+    var nal = Stream{ .allocator = a };
+    errdefer nal.bytes.deinit(a);
+    try nal.bytes.appendSlice(a, &.{ 0x4e, 1, 177 });
+    // payloadSize counts RBSP bytes, excluding emulation prevention.
+    var size = raw.bytes.items.len;
+    while (size >= 255) : (size -= 255) try nal.byte(255);
+    try nal.byte(@intCast(size));
+    for (raw.bytes.items) |v| try nal.byte(v);
+    try nal.byte(0x80);
+    return nal.bytes.toOwnedSlice(a);
 }

@@ -191,13 +191,18 @@ pub const AnnexB = struct {
     rest: []const u8,
 
     pub fn next(it: *AnnexB) !?Nal {
+        return try Nal.parse(try it.nextBytes() orelse return null);
+    }
+
+    /// A complete NAL including its two-byte header, without start codes.
+    pub fn nextBytes(it: *AnnexB) !?[]const u8 {
         if (it.rest.len == 0) return null;
         const marker = "\x00\x00\x01";
         const start = std.mem.indexOf(u8, it.rest, marker) orelse return error.MissingStartCode;
         for (it.rest[0..start]) |v| if (v != 0) return error.MissingStartCode;
         const tail = it.rest[start + 3 ..];
         const end = std.mem.indexOf(u8, tail, marker) orelse tail.len;
-        const n = try Nal.parse(std.mem.trimEnd(u8, tail[0..end], "\x00"));
+        const n = std.mem.trimEnd(u8, tail[0..end], "\x00");
         it.rest = tail[end..];
         return n;
     }

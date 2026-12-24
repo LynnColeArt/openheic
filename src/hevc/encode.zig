@@ -13,6 +13,7 @@ const Arithmetic = write.Arithmetic;
 pub const Options = struct {
     /// VUI signalling only. The encoder never rescales samples.
     full_range: bool = true,
+    chroma_location: u8 = 0,
 };
 
 const Layout = struct {
@@ -124,7 +125,14 @@ fn headers(s: *Stream, y: Plane, l: Layout, opts: Options) !void {
     try s.flag(true); // video signal type present
     try s.bits(5, 3);
     try s.flag(opts.full_range);
-    try s.bits(0, 8); // unspecified color, no timing or restrictions
+    try s.flag(false); // no colour description
+    try s.flag(opts.chroma_location != 0);
+    if (opts.chroma_location != 0) {
+        if (l.format != 1 or opts.chroma_location > 5) return error.InvalidChromaLocation;
+        try s.ue(opts.chroma_location);
+        try s.ue(opts.chroma_location);
+    }
+    try s.bits(0, 6); // no field flags, display window, timing or restrictions
     try s.flag(false); // SPS extension
     try s.alignOne();
 

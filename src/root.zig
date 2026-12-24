@@ -1,3 +1,9 @@
+const writer = @import("writer.zig");
+pub const encode = writer.encode;
+pub const muxHevc = writer.muxHevc;
+pub const EncodeOptions = writer.Options;
+pub const MuxOptions = writer.MuxOptions;
+pub const DepthImage = writer.DepthImage;
 pub const depth = @import("depth.zig");
 pub const hevc = @import("hevc.zig");
 const std = @import("std");
@@ -62,6 +68,7 @@ test {
     _ = @import("container_test.zig");
     _ = @import("hevc_test.zig");
     _ = @import("encode_test.zig");
+    _ = @import("writer_test.zig");
     _ = @import("image_test.zig");
     _ = @import("depth_test.zig");
 }

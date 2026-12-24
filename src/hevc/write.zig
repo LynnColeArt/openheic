@@ -5,6 +5,7 @@ const Context = @import("cabac.zig").Context;
 pub const Stream = struct {
     allocator: std.mem.Allocator,
     bytes: std.ArrayList(u8) = .empty,
+    escape: bool = true,
     zeros: u2 = 0,
     partial: u8 = 0,
     used: u4 = 0,
@@ -16,7 +17,8 @@ pub const Stream = struct {
     }
 
     // Escape only finalized bytes, after arithmetic carries have settled.
-    fn byte(s: *Stream, v: u8) !void {
+    pub fn byte(s: *Stream, v: u8) !void {
+        if (!s.escape) return s.bytes.append(s.allocator, v);
         if (s.zeros == 2 and v <= 3) {
             try s.bytes.append(s.allocator, 3);
             s.zeros = 0;

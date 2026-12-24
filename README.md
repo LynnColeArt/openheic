@@ -1,7 +1,7 @@
 # openheic
 
 A native Zig library for HEIC still images. Decode a primary image to packed
-RGB or RGBA, encode planar samples as lossless HEVC, or inspect the HEIF
+RGB or RGBA, write lossless HEIC with optional depth, or inspect the HEIF
 container without decoding pixels. Use Zig 0.16.0 and import the `openheic`
 module. The library needs no libc or external dependencies.
 
@@ -44,6 +44,47 @@ meet the single-slice intra restrictions below. Color conversion uses
 RGB retains the source transfer curve and primaries. Use `source_color` and
 `icc_profile` for downstream color management or HDR tone mapping.
 
+## Write a HEIC file
+
+Use `heic.encode(allocator, picture, .{})` for a single primary image.
+For a depth map, supply a monochrome plane of stored codes. Its dimensions
+and bit depth can differ from the primary image. Both inputs use the
+plane layout described below. Free the returned bytes with `allocator.free`.
+
+```zig
+pub fn writeWithDepth(
+    allocator: std.mem.Allocator,
+    picture: heic.hevc.Picture,
+    codes: heic.hevc.Plane,
+) ![]u8 {
+    const curve = try heic.depth.Representation.initNonlinear(0.5, 2, &.{ 21, 5 });
+    return heic.encode(allocator, picture, .{
+        .depth = .{ .plane = codes, .representation = curve },
+    });
+}
+```
+
+The example describes type 3 disparity with a range of 0.5 to 2 and two
+interior deviations in transmission order. Supply the actual range and
+1–63 deviations from your calibration. The writer preserves the codes
+exactly. It does not apply the curve or infer physical units. Omit
+`.representation` for an uncalibrated map. The writer stores the HEVC
+depth representation SEI in `auxC` and links the hidden image to the
+primary with `auxl`. Optional `.depth.xmp` accepts uncompressed RDF/XML
+(up to 4 MiB) and is linked to the depth item via `cdsc`.
+
+Set `.color` for primary NCLX signalling (default full range, unspecified
+primaries, transfer and matrix) and `.icc_profile` for an embedded ICC
+profile. To package existing Annex B data without transcoding, use
+`heic.muxHevc(allocator, stream, .{ .depth = .{ .annex_b = depth_stream } })`.
+Each stream must contain exactly one VPS, SPS, PPS and single-slice IDR
+in that order. The muxer reads the headers and assumes valid slice data.
+It defaults to the primary stream's color information.
+
+Output is a still image (`heix`, compatible with `mif1`) with 32-bit
+box sizes and item offsets. The writer supports one primary and at most
+one auxiliary depth image. It does not generate grids or alpha items.
+
 ## Encode a lossless HEVC picture
 
 `heic.hevc.encodeLossless` accepts the same `Picture` returned by
@@ -85,8 +126,7 @@ Range signalling defaults to full range and never changes sample values.
   It signals a Range Extensions still-picture profile. Decoders limited
   to Main or Main 10 may reject this profile.
 
-The stream contains one picture. HEIF packaging, auxiliary associations,
-depth calibration and color profiles are separate from HEVC encoding.
+The stream contains one picture. Use `heic.encode` above for a complete file.
 
 ## Extract a depth map
 
