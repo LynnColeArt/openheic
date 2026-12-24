@@ -333,6 +333,11 @@ four 16×16 tiles, a split extent, a 29×27 output, rotation, a cropped alpha
 image and a monochrome depth ramp with synthetic absolute disparity
 metadata in both fragmented XMP and HEVC SEI.
 
+The [nonlinear disparity fixtures](tools/depth-fixtures/README.md) cover
+every stored code at 8, 10 and 12 bits. HTM writes the type 3 SEI, x265
+encodes the pictures and Nokia HEIF packages them. The offline tests
+compare the linearized depth codes against exact rational reference tables.
+
 The small x265 streams in `src/hevc/fixtures` cover a
 lossless 16×16 input with known residuals (`exact`), a 32×32 test pattern
 with mixed partitions (`rich`), two wavefront rows (`rows`), monochrome

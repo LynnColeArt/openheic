@@ -190,3 +190,49 @@ test "nonlinear metadata requires valid interior nodes" {
     malformed[18] = 0;
     try t.expectError(error.Truncated, sei.parse(&malformed));
 }
+
+test "HTM and Nokia HEIF type 3 files recover every native and linearized sample" {
+    inline for (.{ 8, 10, 12 }) |bits| {
+        const stem = std.fmt.comptimePrint("fixtures/nonlinear-{d}", .{bits});
+        const expected = @embedFile(stem ++ ".lut");
+        const count = 1 << bits;
+        const width = 1 << (bits / 2);
+        var file = try h.parse(t.allocator, @embedFile(stem ++ ".heic"));
+        defer file.deinit();
+        const item = (try h.depthItem(&file, file.primary_id)).?;
+        try t.expect(item.hidden);
+        const cal = try depth.calibration(t.allocator, &file, item.id);
+        const rep = cal.representation.?;
+        try t.expectEqual(.nonlinear, rep.kind);
+        try t.expectEqual(0, rep.reference_view.?);
+        try t.expectEqual(0.5, rep.d_min.?);
+        try t.expectEqual(2, rep.d_max.?);
+        try t.expectEqual(switch (bits) {
+            8 => 2,
+            10 => 3,
+            12 => 63,
+            else => unreachable,
+        }, rep.model_len);
+        var map = try h.decodePlanes(t.allocator, &file, item.id, count);
+        defer map.deinit();
+        const y = map.planes.y;
+        try t.expectEqual(bits, y.depth);
+        try t.expectEqual(width, y.width);
+        try t.expectEqual(width, y.height);
+        try t.expectEqual(count * 2, expected.len);
+        const curve = try rep.linearizer(y.depth);
+        try t.expectError(error.MissingCalibration, cal.converter(y.depth, .automatic));
+        const stereo = try cal.converter(y.depth, .{ .stereo = .{ .focal_px = 100, .baseline_m = 0.01 } });
+        var primary = try h.decodePlanes(t.allocator, &file, file.primary_id, count);
+        defer primary.deinit();
+        for (0..count) |i| {
+            const code = y.row(i / width)[i % width];
+            try t.expectEqual(i, code);
+            const linear = std.mem.readInt(u16, expected[2 * i ..][0..2], .little);
+            try t.expectEqual(linear, curve.code(code).?);
+            const fraction = @as(f64, @floatFromInt(linear)) / (count - 1);
+            try t.expectEqual(@as(u16, @intFromFloat(@round(255 * fraction))), primary.planes.y.row(i / width)[i % width]);
+            try t.expectApproxEqAbs(1 / (0.5 + 1.5 * fraction), stereo.meters(code).?, 1e-14);
+        }
+    }
+}
