@@ -159,13 +159,13 @@ depth. Auxiliary samples remain lossless.
   prediction by absolute residuals, derives chroma from luma and uses
   4×4 transforms.
 - `.full` recursively compares 32×32, 16×16 and 8×8 coding units.
-  Partial units split at the coded picture boundary. Within each candidate
-  the encoder ranks planar, DC and all 33 angular luma modes using one
-  transform. With that luma direction fixed, it searches a separate
-  transform tree for each of the five chroma choices. At each node it
-  compares a single transform with four independently optimized children
-  using the combined cost of Y, Cb and Cr. Detail in either chroma plane
-  can trigger a split even on flat luma. Monochrome uses one luma tree.
+  Partial units split at the coded picture boundary. For each complete
+  unit, full search considers all 35 luma directions paired with all five
+  chroma choices (175 combinations), or 35 directions for monochrome.
+  Each pair gets its own recursive transform search down to 4×4. The
+  combined cost of Y, Cb and Cr determines both the modes and the tree.
+  This lets chroma detail change the luma direction through derived
+  chroma prediction, even when the luma samples are constant.
   Subsampled chroma stops splitting at 4×4, with paired blocks for 4:2:2.
 
 Full search minimizes `D + λR`. Distortion sums squared reconstruction
@@ -177,8 +177,15 @@ children in coding order, so later children can predict from earlier
 reconstructions. While choosing children, the search assumes both parent
 chroma flags are set when their values are still unknown. If either plane
 has no coded coefficients, it recalculates the subtree rate with the
-actual flags before comparing the split and unsplit costs. Only the
-winning partition reaches the output stream.
+actual flags before comparing the split and unsplit costs. The search
+can stop a trial early when its accumulated cost cannot beat the best
+alternative and the relevant flags are final. Only the winning partition
+reaches the output stream.
+
+The mode search covers every legal pair for the encoder’s 2N×2N
+prediction units. Tree decisions are local. Each child commits its best
+partition before the next child is evaluated, so this does not enumerate
+every combination of sibling trees.
 
 For lossy pictures, `λ = 0.57 × 2^((QP − 12)/3 + 2 × (bit_depth − 8))`.
 Lossless candidates have zero distortion, so only rate matters.

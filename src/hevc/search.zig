@@ -77,23 +77,21 @@ const Window = struct {
         for (0..n) |j| {
             const src = w.src.row(@min(y + j, w.src.height - 1));
             const pred = p.row(v + j)[x..][0..n];
-            for (pred, 0..) |sample, i| {
+            for (pred, 0..) |*sample, i| {
                 const target = src[@min(x + i, w.src.width - 1)];
-                coeff[n * j + i] = @as(i16, @intCast(target)) - @as(i16, @intCast(sample));
+                coeff[n * j + i] = @as(i16, @intCast(target)) - @as(i16, @intCast(sample.*));
+                if (w.qp == null) sample.* = target;
             }
         }
         coded.* = !std.mem.allEqual(i16, coeff, 0);
+        const q = w.qp orelse return 0;
         if (!coded.*) return 0;
+        transform.quantize(coeff, n, q, p.depth, luma);
+        coded.* = !std.mem.allEqual(i16, coeff, 0);
         var scratch: [1024]i16 = undefined;
         const recon = scratch[0 .. n * n];
-        if (w.qp) |q| {
-            transform.quantize(coeff, n, q, p.depth, luma);
-            coded.* = !std.mem.allEqual(i16, coeff, 0);
-        }
         @memcpy(recon, coeff);
-        if (w.qp) |q| {
-            if (coded.*) transform.inverse(recon, n, q, p.depth, luma, false, null);
-        }
+        if (coded.*) transform.inverse(recon, n, q, p.depth, luma, false, null);
         const peak = (@as(i32, 1) << @intCast(p.depth)) - 1;
         var sse: u64 = 0;
         for (0..n) |j| for (p.row(v + j)[x..][0..n], 0..) |*sample, i| {
@@ -267,7 +265,7 @@ const Search = struct {
 
     // Each trial starts with the same references and entropy state. Chroma
     // follows the luma tree until it reaches the minimum transform size.
-    fn partition(s: *Search, r: Region, u: *Unit, state: *Trial, depth: usize) !void {
+    fn partition(s: *Search, r: Region, u: *Unit, state: *Trial, depth: usize, ceiling: u64) !void {
         const t = &s.scratch;
         const color = s.fmt == 3 or (s.fmt != 0 and r.size >= 8);
         const shared = color and r.size == 8 and s.fmt != 3;
@@ -300,9 +298,15 @@ const Search = struct {
             prefix.uv = .{ .{ true, false }, .{ true, false } };
         }
         try prefix.emitPrefix(&split.a, &split.c, s.fmt, r.log(), depth, true, @splat(true));
+        const limit = @min(ceiling, leaf.cost(s.lambda));
         for (0..4) |i| {
+            // Distortion and rate cannot decrease once the split prefix is
+            // final. Until both chroma flags are known, replay can lower
+            // the rate, so do not prune or pass a bound to the child.
+            const fixed = !color or shared or (f.present(0) and f.present(1));
+            if (fixed and split.cost(s.lambda) >= limit) break;
             const child = r.child(i);
-            try s.partition(child, u, &split, depth + 1);
+            try s.partition(child, u, &split, depth + 1, if (fixed) limit else std.math.maxInt(u64));
             if (color and !shared) f.include(t.flags[child.id]);
         }
         if (shared) {
@@ -312,7 +316,7 @@ const Search = struct {
             split.c = state.c;
             try t.emit(r, u.*, &split.a, &split.c, s.fmt, depth, @splat(true));
         }
-        if (split.cost(s.lambda) < leaf.cost(s.lambda)) {
+        if (split.cost(s.lambda) < limit) {
             state.* = split;
         } else {
             u.splits = saved;
@@ -326,48 +330,38 @@ const Search = struct {
     fn choose(s: *Search, r: Region, state: *State) !Unit {
         const row = (r.y / 8) % 4;
         const col = (r.x / 8) % 4;
-        var u = Unit{ .left = state.left.modes[row], .above = state.top.modes[col], .bypass = s.planes[0].qp == null };
-        const t = &s.scratch;
-        const w = &s.planes[0];
-        var best: u64 = std.math.maxInt(u64);
-        var mode: u8 = 0;
-        // Rank luma directions on a single transform. Each chroma mode
-        // then competes with its own jointly optimized transform tree.
-        for (0..35) |m| {
-            var candidate = state.trial;
-            u.luma = @intCast(m);
-            candidate.sse += t.luma(w, r, u);
-            try u.header(r, &candidate.a, &candidate.c, 0);
-            try t.emit(r, u, &candidate.a, &candidate.c, 0, 0, @splat(true));
-            const cost = candidate.cost(s.lambda);
-            if (cost < best) {
-                best = cost;
-                mode = u.luma;
-            }
-        }
-        u.luma = mode;
         const start = state.trial;
-        best = std.math.maxInt(u64);
         const count: usize = if (s.fmt == 0) 1 else 5;
-        for (0..count) |i| {
-            var choice = u;
-            choice.splits = 0;
-            choice.index = @intCast(i);
-            if (s.fmt != 0) choice.chroma = intra.chromaPrediction(mode, s.fmt, choice.index);
-            var candidate = start;
-            s.clear(r);
-            try choice.header(r, &candidate.a, &candidate.c, s.fmt);
-            try s.partition(r, &choice, &candidate, 0);
-            const cost = candidate.cost(s.lambda);
-            if (cost < best) {
-                best = cost;
-                state.trial = candidate;
-                u = choice;
+        var best: u64 = std.math.maxInt(u64);
+        var u: Unit = undefined;
+        // Derived chroma depends on the luma direction. Score each legal
+        // syntax pair from the same CABAC state with its own transform tree.
+        for (0..35) |m| {
+            for (0..count) |i| {
+                var choice = Unit{
+                    .left = state.left.modes[row],
+                    .above = state.top.modes[col],
+                    .bypass = s.planes[0].qp == null,
+                    .luma = @intCast(m),
+                    .index = @intCast(i),
+                };
+                if (s.fmt != 0) choice.chroma = intra.chromaPrediction(choice.luma, s.fmt, choice.index);
+                var candidate = start;
+                try choice.header(r, &candidate.a, &candidate.c, s.fmt);
+                if (candidate.cost(s.lambda) >= best) continue;
+                s.clear(r);
+                try s.partition(r, &choice, &candidate, 0, best);
+                const cost = candidate.cost(s.lambda);
+                if (cost < best) {
+                    best = cost;
+                    state.trial = candidate;
+                    u = choice;
+                }
             }
         }
-        if (u.index != count - 1) s.restore(r, u);
-        state.left.update(row, r, mode);
-        state.top.update(col, r, mode);
+        s.restore(r, u);
+        state.left.update(row, r, u.luma);
+        state.top.update(col, r, u.luma);
         return u;
     }
 
@@ -515,29 +509,54 @@ test "all 35 luma modes and five chroma choices are selectable" {
     }
 }
 
-test "chroma alone can split a transform and the winning trial matches reconstruction" {
-    const r = Region{ .x = 0, .y = 0, .size = 16 };
-    var src: [3][256]u16 = undefined;
-    var rec: [3][17 * 16]u16 = undefined;
-    for ([_]u32{ 1, 2, 3 }) |fmt| {
-        var s = Search{ .height = 16, .fmt = fmt, .lambda = multiplier(26, 8) };
+const TestBlock = struct {
+    src: [3][256]u16 = undefined,
+    rec: [3][17 * 16]u16 = undefined,
+
+    fn init(f: *TestBlock, size: usize, fmt: u32) Search {
+        var s = Search{ .height = size, .fmt = fmt, .lambda = multiplier(26, 8) };
         for (s.components(), 0..) |*w, k| {
             const dx: usize = if (k == 0 or fmt == 3) 1 else 2;
             const dy: usize = if (k != 0 and fmt == 1) 2 else 1;
-            const width = r.size / dx;
-            const height = r.size / dy;
-            @memset(&rec[k], predict.unavailable);
+            const width = size / dx;
+            const height = size / dy;
+            @memset(&f.rec[k], predict.unavailable);
             w.* = .{
-                .src = .{ .samples = &src[k], .width = width, .height = height, .stride = width, .depth = 8 },
-                .rec = .{ .samples = &rec[k], .width = width, .height = height + 1, .stride = width, .depth = 8 },
+                .src = .{ .samples = &f.src[k], .width = width, .height = height, .stride = width, .depth = 8 },
+                .rec = .{ .samples = &f.rec[k], .width = width, .height = height + 1, .stride = width, .depth = 8 },
                 .dx = dx,
                 .dy = dy,
                 .qp = 26,
             };
         }
+        return s;
+    }
+
+    // Measure the chosen syntax and reconstructed samples independently
+    // of the cost accumulated during recursive search.
+    fn measure(s: *Search, r: Region, u: Unit, start: Trial) !Trial {
+        var check = start;
+        try u.header(r, &check.a, &check.c, s.fmt);
+        try s.scratch.emit(r, u, &check.a, &check.c, s.fmt, 0, @splat(true));
+        for (s.components()) |w| for (0..w.src.height) |y| {
+            for (w.src.row(y), w.rec.row(y + 1)) |a, b| {
+                const delta = @as(i32, a) - b;
+                check.sse += @intCast(delta * delta);
+            }
+        };
+        return check;
+    }
+};
+
+test "chroma alone can split a transform and the winning trial matches reconstruction" {
+    const r = Region{ .x = 0, .y = 0, .size = 16 };
+    var fixture = TestBlock{};
+    const src = &fixture.src;
+    for ([_]u32{ 1, 2, 3 }) |fmt| {
+        var s = fixture.init(r.size, fmt);
         const Pattern = enum { flat, cb, cr, shared };
         for ([_]Pattern{ .flat, .cb, .cr, .shared }) |pattern| {
-            for (&src) |*plane| @memset(plane, 128);
+            for (src) |*plane| @memset(plane, 128);
             if (pattern == .shared) {
                 // Force 4x4 luma children and leave nonzero chroma error.
                 // Subsampled chroma must contribute to SSE exactly once.
@@ -556,16 +575,79 @@ test "chroma alone can split a transform and the winning trial matches reconstru
             try std.testing.expectEqual(pattern != .flat, u.split(r));
             if (pattern == .shared) try std.testing.expect(u.split(r.child(0)));
 
-            var check = start;
-            try u.header(r, &check.a, &check.c, fmt);
-            try s.scratch.emit(r, u, &check.a, &check.c, fmt, 0, @splat(true));
-            for (s.components()) |w| for (0..w.src.height) |y| {
-                for (w.src.row(y), w.rec.row(y + 1)) |a, b| {
-                    const delta = @as(i32, a) - b;
-                    check.sse += @intCast(delta * delta);
-                }
-            };
+            const check = try TestBlock.measure(&s, r, u, start);
             try std.testing.expectEqualDeep(check, state.trial);
         }
+    }
+}
+
+test "derived chroma can change the winning luma direction with identical luma samples" {
+    const r = Region{ .x = 8, .y = 0, .size = 8 };
+    var src: [3][24 * 8]u16 = undefined;
+    var rec: [3][24 * 17]u16 = undefined;
+    var s = Search{ .height = 8, .fmt = 3, .lambda = multiplier(26, 8) };
+    for (s.components(), 0..) |*w, k| {
+        @memset(&src[k], 128);
+        @memset(&rec[k], 128);
+        w.* = .{
+            .src = .{ .samples = &src[k], .width = 24, .height = 8, .stride = 24, .depth = 8 },
+            .rec = .{ .samples = &rec[k], .width = 24, .height = 17, .stride = 24, .depth = 8 },
+            .dx = 1,
+            .dy = 1,
+            .qp = 26,
+        };
+    }
+    const start = State{ .trial = .{ .a = .{ .range = 510 }, .c = Contexts.init(26) } };
+    var state = start;
+    const flat = try s.choose(r, &state);
+    try std.testing.expectEqual(0, flat.luma);
+
+    // Direction 18 is only available to chroma through derived mode.
+    var rng = std.Random.DefaultPrng.init(73);
+    for (s.planes[1..]) |*w| {
+        for (w.rec.samples) |*v| v.* = rng.random().int(u8);
+        w.clear(r);
+        predict.reconstruct(w.rec, .{ .left = 0, .top = 0, .right = 24, .bottom = 17 }, 8, 1, 8, 18, false, true, false, null);
+        for (0..8) |y| @memcpy(w.src.row(y)[8..16], w.rec.row(y + 1)[8..16]);
+    }
+    state = start;
+    const directional = try s.choose(r, &state);
+    try std.testing.expectEqual(18, directional.luma);
+    try std.testing.expectEqual(0, directional.index);
+    try std.testing.expectEqual(0, state.trial.sse);
+}
+
+test "bounded mode search agrees with exhaustive 8x8 syntax and reconstruction" {
+    // At 8x8 there are only two legal transform trees. Directly measure
+    // both for every mode pair, independently of partition() and its bounds.
+    const r = Region{ .x = 0, .y = 0, .size = 8 };
+    var fixture = TestBlock{};
+    var rng = std.Random.DefaultPrng.init(1321);
+    for ([_]u32{ 0, 1, 2, 3 }) |fmt| {
+        var s = fixture.init(r.size, fmt);
+        for (s.components()) |w| {
+            for (w.src.samples[0 .. w.src.width * w.src.height]) |*v| v.* = rng.random().int(u8);
+        }
+        const start = Trial{ .a = .{ .range = 377 }, .c = Contexts.init(26) };
+        var state = State{ .trial = start };
+        const winner = try s.choose(r, &state);
+        var best: u64 = std.math.maxInt(u64);
+        var expected: Unit = undefined;
+        const count: usize = if (fmt == 0) 1 else 5;
+        for (0..35) |m| for (0..count) |i| {
+            for (0..2) |split| {
+                var u = Unit{ .left = 1, .above = 1, .bypass = false, .luma = @intCast(m), .index = @intCast(i), .splits = @intCast(split) };
+                if (fmt != 0) u.chroma = intra.chromaPrediction(u.luma, fmt, u.index);
+                s.restore(r, u);
+                const trial = try TestBlock.measure(&s, r, u, start);
+                const cost = trial.cost(s.lambda);
+                if (cost < best) {
+                    best = cost;
+                    expected = u;
+                }
+            }
+        };
+        try std.testing.expectEqual(best, state.trial.cost(s.lambda));
+        try std.testing.expectEqualDeep(expected, winner);
     }
 }
