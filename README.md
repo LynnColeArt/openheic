@@ -249,6 +249,14 @@ The default fast search stays serial.
   directions. Single-threaded builds always run serially. If the OS
   cannot start a worker, encoding continues with the threads available.
 
+For two comparable full-search jobs on Linux, start with equal CPU
+access for both processes. For example, on a host where CPUs 0–3 are
+four distinct available cores, launch both jobs with `taskset -c 0-3`.
+Also try separate pairs (`0,1` and `2,3`) if the jobs run continuously.
+The library leaves CPU affinity to the application. Use the
+[paired latency benchmark](tools/benchmarks.md#fairness-between-encoders)
+to check the trade-off on your hardware.
+
 Each thread claims the next luma direction and evaluates all of its
 chroma choices together. For 8×8 coding units the encoder uses at most
 four threads for color and runs monochrome trials on the caller. Larger

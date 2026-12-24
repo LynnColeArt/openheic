@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from itertools import permutations
+from math import ceil
 from statistics import median
 import struct
 import subprocess
@@ -31,49 +32,83 @@ def run_pair(processes, threads, reference):
     return reference, times
 
 
+def p90(values):
+    ordered = sorted(values)
+    return ordered[ceil(0.9 * len(ordered)) - 1]
+
+
+def report(threads, label, rows, baseline):
+    # A pair finishes when its slower encoder finishes. Measure disparity
+    # within each pair so alternating winners cannot hide long waits.
+    rate = 2000 * len(rows) / sum(map(max, rows))
+    speedup = median(max(b) / max(r) for b, r in zip(baseline, rows))
+    gap = [100 * abs(a - b) / max(a, b) for a, b in rows]
+    first, second = zip(*rows)
+    print(f"{threads} {label} median {median(first):.2f}/{median(second):.2f} ms "
+          f"p90 {p90(first):.2f}/{p90(second):.2f} ms "
+          f"gap median/p90 {median(gap):.2f}/{p90(gap):.2f}% "
+          f"pair p90 {p90(map(max, rows)):.2f} ms "
+          f"{rate:.3f} images/s paired speedup {speedup:.3f}x")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
     parser.add_argument("binaries", nargs="+", help="benchmark builds, baseline first")
-    parser.add_argument("--cpus", nargs=2, default=["0-3", "0,1"])
+    parser.add_argument("--cpus", nargs=2, action="append", metavar=("FIRST", "SECOND"),
+                        help="taskset masks (default 0-3 0,1). Repeat to compare placements of one build.")
+    parser.add_argument("--threads", nargs="+", type=int, default=[4, 7],
+                        help="distinct encoder thread limits, 0 selects automatically")
     parser.add_argument("--crop", type=int, default=160)
     parser.add_argument("--rounds", type=int, default=6)
     args = parser.parse_args()
-    if len(set(args.binaries)) != len(args.binaries) or not 2 <= len(args.binaries) <= 3:
-        parser.error("supply two or three distinct benchmark builds")
+    masks = args.cpus or [["0-3", "0,1"]]
+    if len(masks) == 1:
+        cases = {b: (b, masks[0]) for b in args.binaries}
+    elif len(args.binaries) == 1:
+        cases = {"/".join(m): (args.binaries[0], m) for m in masks}
+    else:
+        parser.error("compare either builds or CPU placements in a single run")
+    if not 2 <= len(cases) <= 3 or len(cases) != max(len(args.binaries), len(masks)):
+        parser.error("supply two or three distinct builds or CPU placements")
     if args.rounds < 1:
         parser.error("rounds must be positive")
 
-    orders = list(permutations(args.binaries))
-    samples = {(t, b): [] for t in (4, 7) for b in args.binaries}
+    if len(set(args.threads)) != len(args.threads) or not all(0 <= n <= 255 for n in args.threads):
+        parser.error("thread limits must be distinct integers from 0 to 255")
+
+    orders = list(permutations(cases))
+    samples = {(t, label): [] for t in args.threads for label in cases}
     with ExitStack() as stack:
         pairs = {}
         reference = None
-        for binary in args.binaries:
-            pairs[binary] = [
+        for label, (binary, cpus) in cases.items():
+            pairs[label] = [
                 stack.enter_context(subprocess.Popen(
                     ["taskset", "-c", mask, binary, args.image, "worker", "1", str(args.crop)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 ))
-                for mask in args.cpus
+                for mask in cpus
             ]
-            reference, _ = run_pair(pairs[binary], 1, reference)
+            reference, _ = run_pair(pairs[label], 1, reference)
 
         for i in range(args.rounds):
-            for threads in ((4, 7) if i % 2 == 0 else (7, 4)):
-                for binary in orders[i % len(orders)]:
-                    _, times = run_pair(pairs[binary], threads, reference)
-                    samples[threads, binary].append(times)
-                    print(i, threads, binary, *times, flush=True)
+            # Rotate the thread limits and alternate the first pipe written.
+            # Restore the original CPU mask order before recording latency.
+            offset = i % len(args.threads)
+            for threads in args.threads[offset:] + args.threads[:offset]:
+                for label in orders[i % len(orders)]:
+                    processes = pairs[label]
+                    if i % 2:
+                        processes = processes[::-1]
+                    _, times = run_pair(processes, threads, reference)
+                    if i % 2:
+                        times.reverse()
+                    samples[threads, label].append(times)
+                    print(i, threads, label, *times, flush=True)
 
-    # The next pair starts only after the slower process finishes.
-    for (threads, binary), rows in samples.items():
-        baseline = samples[threads, args.binaries[0]]
-        rate = 2000 * len(rows) / sum(map(max, rows))
-        speedup = median(max(b) / max(r) for b, r in zip(baseline, rows))
-        first, second = map(median, zip(*rows))
-        print(f"{threads} {binary} median {first:.2f}/{second:.2f} ms "
-              f"{rate:.3f} images/s paired speedup {speedup:.3f}x")
+    for (threads, label), rows in samples.items():
+        report(threads, label, rows, samples[threads, next(iter(cases))])
 
 
 if __name__ == "__main__":

@@ -334,3 +334,86 @@ The second process did not always benefit. Its median at seven threads
 went from 408.64 to 431.51 ms in the repeat, while the first process
 went from 336.54 to 301.50 ms. The overall gains on this crop do not
 guarantee lower latency for each competing encoder.
+
+## Fairness between encoders
+
+The previous test gave one encoder access to four cores and the other
+access to two of those four. To distinguish unequal CPU access from
+worker scheduling, we compared three placements of the same ReleaseFast
+build at `735d93e`. The union of available CPUs stayed fixed in each run.
+Each CPU in a set represented a different physical core on this Linux host.
+The input was the same 160×160 crop of the pug photo, full 4:2:0 search
+at QP 26. The host was shared with other workloads.
+
+Build `./bench` as above and run the following command. The first pair
+of masks is the baseline. Thread limit 0 selects automatic sizing, so
+changing the masks can also change the pool size. Explicit limits 4 and 7
+hold that setting constant.
+
+```sh
+python3 tools/compete.py photo.heic ./bench --rounds 12 --threads 0 4 7 \
+  --cpus 0-3 0,1 --cpus 0-3 0-3 --cpus 0,1 2,3
+```
+
+The controller alternates which encoder receives the first request,
+rotates the order of the thread limits and cycles through the six
+placement orders. It checks both HEICs against a serial reference
+on every round. Each encoder measures its own elapsed time. Requests
+are issued back to back, so the measurements exclude any difference in
+when the two processes start timing.
+
+The gap for a pair is `100 × |A − B| / max(A, B)`, where A and B are
+the encode times. A gap of 0% means equal durations. Computing the gap
+before taking the median captures imbalances even if the faster process
+changes from round to round. P90 uses the nearest rank, the 11th sorted
+value in 12 rounds. Pair P90 measures the slower encoder in each round.
+A smaller gap is useful only alongside acceptable latency and throughput.
+
+### Scheduler experiments
+
+With the original unequal masks, we tried rejecting workers after 28
+of the 35 directions were claimed and, separately, using the rounded
+mean participation plus one spare instead of the peak plus one. In
+12 rounds the median gap at four threads was 20.0% with the existing
+policy, 21.2% with the cutoff and 23.5% with the mean. At seven threads
+the gaps were 20.3%, 24.5% and 22.3%. Neither experiment improved
+fairness at either limit, so the library keeps the existing policy.
+
+### Placement results
+
+Each row represents 12 rounds. The second run used CPUs 2–5 under
+heavier host load. Compare placements within each run and thread limit.
+The [individual measurements](competition-samples.csv) preserve the
+pairing and CPU masks. Each of the 432 timed HEICs matched its run's
+serial reference.
+
+| Limit | First / second CPUs | Median ms, first / second | Median gap | P90 gap | Pair P90 ms | Images/s |
+|---|---|---:|---:|---:|---:|---:|
+| Auto | 0-3 / 0,1 | 296 / 406 | 25.3% | 29.0% | 475 | 4.85 |
+| Auto | 0-3 / 0-3 | 337 / 330 | 3.3% | 7.3% | 424 | 5.65 |
+| Auto | 0,1 / 2,3 | 374 / 333 | 6.9% | 11.7% | 449 | 5.22 |
+| 4 | 0-3 / 0,1 | 310 / 377 | 19.4% | 26.1% | 462 | 5.13 |
+| 4 | 0-3 / 0-3 | 320 / 331 | 3.7% | 6.3% | 410 | 5.76 |
+| 4 | 0,1 / 2,3 | 336 / 335 | 2.6% | 6.5% | 388 | 5.70 |
+| 7 | 0-3 / 0,1 | 316 / 386 | 17.3% | 27.1% | 486 | 5.04 |
+| 7 | 0-3 / 0-3 | 355 / 347 | 2.8% | 13.9% | 521 | 5.15 |
+| 7 | 0,1 / 2,3 | 330 / 324 | 4.0% | 14.7% | 406 | 5.68 |
+| Auto | 2-5 / 2,3 | 956 / 1073 | 19.9% | 40.6% | 1406 | 1.78 |
+| Auto | 2-5 / 2-5 | 1030 / 938 | 3.7% | 17.7% | 1578 | 1.85 |
+| Auto | 2,3 / 4,5 | 980 / 939 | 12.5% | 28.4% | 1158 | 2.02 |
+| 4 | 2-5 / 2,3 | 973 / 911 | 9.3% | 32.3% | 1343 | 1.90 |
+| 4 | 2-5 / 2-5 | 911 / 886 | 5.3% | 17.1% | 1391 | 2.03 |
+| 4 | 2,3 / 4,5 | 815 / 877 | 9.7% | 19.0% | 1139 | 2.18 |
+| 7 | 2-5 / 2,3 | 1005 / 977 | 4.8% | 20.8% | 1404 | 1.83 |
+| 7 | 2-5 / 2-5 | 1004 / 927 | 6.3% | 14.8% | 1435 | 1.88 |
+| 7 | 2,3 / 4,5 | 829 / 786 | 9.5% | 20.3% | 1062 | 2.26 |
+
+With automatic sizing, equal access gave the smallest median gap in
+both runs. Separate pairs of cores improved the median gap, throughput
+and pair P90 together relative to the original placement in both runs.
+At explicit limits, equal access improved throughput in all four
+comparisons but did not always reduce pair P90. Under heavier load at
+seven threads, the median gap increased from 4.8% to 6.3%, even though
+the P90 gap fell. Affinity cannot eliminate delays from other workloads.
+Check the CPU topology before choosing masks. Two hardware threads on
+one physical core need not perform like two separate cores.
