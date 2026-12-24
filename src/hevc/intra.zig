@@ -18,10 +18,23 @@ pub const CodingUnit = struct {
     qp_delta: ?i32 = null,
 };
 
+pub const PlaneId = enum { y, cb, cr };
+
+/// Includes uncoded transforms, which still require prediction.
+pub const Prediction = struct {
+    x: u16,
+    y: u16,
+    size: u8,
+    mode: u8,
+    plane: PlaneId,
+    unit_index: u8,
+    block_index: ?u16,
+};
+
 pub const Block = struct {
     /// Index in this CTU's units array.
     unit_index: u8,
-    plane: enum { y, cb, cr },
+    plane: PlaneId,
     x: u32,
     y: u32,
     size: u32,
@@ -34,6 +47,8 @@ pub const Block = struct {
 pub const Ctu = struct {
     x: u32,
     y: u32,
+    predictions: [768]Prediction,
+    prediction_count: usize,
     units: [64]CodingUnit,
     unit_count: usize,
     blocks: [768]Block,
@@ -168,6 +183,7 @@ pub const Traversal = struct {
         if (!above) @memset(it.top_depth[it.x * size / 8 ..][0 .. size / 8], 0);
         out.x = it.x * size;
         out.y = it.y * size;
+        out.prediction_count = 0;
         out.unit_count = 0;
         out.block_count = 0;
         out.level_count = 0;
@@ -329,13 +345,12 @@ pub const Traversal = struct {
             return;
         }
         const luma = try it.d.decision(&it.c.cbf_luma[@intFromBool(depth == 0)]);
-        if (!luma and !coded[0] and !coded[1] and !coded[2] and !coded[3]) return;
-        if (it.need_delta) {
+        if (it.need_delta and (luma or coded[0] or coded[1] or coded[2] or coded[3])) {
             cu.qp_delta = try it.delta();
             it.need_delta = false;
         }
         const quadrant: usize = if (cu.nxn) (x - cu.x) / (cu.size / 2) + 2 * ((y - cu.y) / (cu.size / 2)) else 0;
-        if (luma) try it.block(out, cu, 0, x, y, log, cu.luma[quadrant], log < 4);
+        try it.block(out, cu, luma, 0, x, y, log, cu.luma[quadrant], log < 4);
         // Subsampled chroma is coded once at the last 4x4 luma child.
         if (fmt == 0 or (fmt != 3 and log == 2 and idx != 3)) return;
         const cl = if (fmt == 3) log else @max(log - 1, 2);
@@ -343,12 +358,23 @@ pub const Traversal = struct {
         const cy = if (fmt == 3) y else (y & ~@as(u32, 7)) / (if (fmt == 1) @as(u32, 2) else 1);
         for (0..2) |plane| {
             for (0..vertical) |i| {
-                if (coded[plane * 2 + i]) try it.block(out, cu, plane + 1, cx, cy + @as(u32, @intCast(i)) * side(cl), cl, cu.chroma[if (fmt == 3) quadrant else 0], log < 4);
+                try it.block(out, cu, coded[plane * 2 + i], plane + 1, cx, cy + @as(u32, @intCast(i)) * side(cl), cl, cu.chroma[if (fmt == 3) quadrant else 0], log < 4);
             }
         }
     }
 
-    fn block(it: *Traversal, out: *Ctu, cu: *const CodingUnit, plane: usize, x: u32, y: u32, log: u32, mode: u8, directional: bool) !void {
+    fn block(it: *Traversal, out: *Ctu, cu: *const CodingUnit, coded: bool, plane: usize, x: u32, y: u32, log: u32, mode: u8, directional: bool) !void {
+        out.predictions[out.prediction_count] = .{
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .plane = @enumFromInt(plane),
+            .size = @intCast(side(log)),
+            .mode = mode,
+            .unit_index = @intCast(out.unit_count - 1),
+            .block_index = if (coded) @intCast(out.block_count) else null,
+        };
+        out.prediction_count += 1;
+        if (!coded) return;
         const skip = it.p.transform_skip and !cu.bypass and log <= it.p.max_skip_log and try it.d.decision(&it.c.transform_skip[@intFromBool(plane != 0)]);
         const size = side(log);
         const b = Block{

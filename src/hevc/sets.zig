@@ -142,19 +142,50 @@ fn vui(b: *Bits, layers: u32) !Vui {
     return v;
 }
 
-fn scalingList(b: *Bits) !void {
+pub const Matrix = struct {
+    dc: u8 = 16,
+    weights: [64]u8 = .{
+        16, 16, 16, 16, 17, 18, 21, 24,
+        16, 16, 16, 16, 17, 19, 22, 25,
+        16, 16, 17, 18, 20, 22, 25, 29,
+        16, 16, 18, 21, 24, 27, 31, 36,
+        17, 17, 20, 24, 30, 35, 41, 47,
+        18, 19, 22, 27, 35, 44, 54, 65,
+        21, 22, 25, 31, 41, 54, 70, 88,
+        24, 25, 29, 36, 47, 65, 88, 115,
+    },
+};
+pub const ScalingLists = [4][3]Matrix;
+const defaults: ScalingLists = .{ @splat(.{ .weights = @splat(16) }), @splat(.{}), @splat(.{}), @splat(.{}) };
+
+fn scalingList(b: *Bits) !ScalingLists {
+    var lists = defaults;
     for (0..4) |size| {
         const step: usize = if (size == 3) 3 else 1;
-        var matrix: usize = 0;
-        while (matrix < 6) : (matrix += step) {
+        const n: usize = if (size == 0) 4 else 8;
+        var id: usize = 0;
+        while (id < 6) : (id += step) {
             if (!try b.flag()) {
-                _ = try b.ue(@intCast(matrix / step));
+                const delta = try b.ue(@intCast(id / step));
+                if (id < 3 and delta != 0) lists[size][id] = lists[size][id - delta * step];
                 continue;
             }
-            if (size > 1) _ = try b.se(-7, 247);
-            for (0..@as(usize, if (size == 0) 16 else 64)) |_| _ = try b.se(-128, 127);
+            var m = Matrix{};
+            if (size > 1) m.dc = @intCast(8 + try b.se(-7, 247));
+            var value: u8 = if (size > 1) m.dc else 8;
+            for (0..2 * n - 1) |sum| {
+                for (sum -| (n - 1)..@min(sum + 1, n)) |x| {
+                    value +%= @bitCast(@as(i8, @intCast(try b.se(-128, 127))));
+                    m.weights[(sum - x) * n + x] = value;
+                }
+            }
+            if (id < 3) lists[size][id] = m;
         }
     }
+    // 4:4:4 uses the 16x16 chroma lists for 32x32 chroma transforms.
+    lists[3][1] = lists[2][1];
+    lists[3][2] = lists[2][2];
+    return lists;
 }
 
 // A slice-local predicted set can select any earlier SPS set.
@@ -181,6 +212,7 @@ pub fn referenceSet(b: *Bits, earlier: []const u8, local: bool) !u8 {
 }
 
 pub const Sps = struct {
+    scaling: ?ScalingLists = null,
     id: u32,
     vps_id: u32,
     sub_layers: u32,
@@ -261,7 +293,7 @@ pub fn sps(input: Bits) !Sps {
     s.log2_max_tb = min_tb + try b.ue(@min(5, s.log2_ctb_size) - min_tb);
     _ = try b.ue(s.log2_ctb_size - min_tb);
     s.intra_depth = try b.ue(s.log2_ctb_size - min_tb);
-    if (try b.flag() and try b.flag()) try scalingList(&b);
+    if (try b.flag()) s.scaling = if (try b.flag()) try scalingList(&b) else defaults;
     try b.skip(1); // asymmetric motion partitions
     s.sao = try b.flag();
     s.pcm = try b.flag();
@@ -291,6 +323,7 @@ pub fn sps(input: Bits) !Sps {
 }
 
 pub const Pps = struct {
+    scaling: ?ScalingLists = null,
     id: u32,
     sps_id: u32,
     dependent_slices: bool,
@@ -368,7 +401,7 @@ pub fn pps(input: Bits) !Pps {
             p.tc_offset_div2 = try b.se(-6, 6);
         }
     }
-    if (try b.flag()) try scalingList(&b);
+    if (try b.flag()) p.scaling = try scalingList(&b);
     try b.skip(1);
     _ = try b.ue(4);
     p.slice_header_extension = try b.flag();

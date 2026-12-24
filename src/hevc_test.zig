@@ -401,3 +401,55 @@ test "four single-CTU tiles restart CABAC and neighbor availability" {
     }
     try t.expect(!try it.next(&ctu));
 }
+
+// Reference planes decoded with FFmpeg -skip_loop_filter all -apply_cropping 0.
+// Hash the complete coded Y, Cb and Cr planes as little-endian u16 samples.
+test "pre-filter samples agree with reference decoder across formats" {
+    inline for (.{
+        .{ "exact", 0xb100741f },   .{ "rich", 0xb9f26e05 },    .{ "rows", 0xe16f09e4 },
+        .{ "gray", 0x30f901c6 },    .{ "yuv422p", 0x7a87c5b4 }, .{ "hd", 0xecfc7623 },
+        .{ "depth12", 0x107b222d },
+    }) |case| {
+        const pic = try Picture.parse(@embedFile("hevc/fixtures/" ++ case[0] ++ ".265"));
+        const pixels = try t.allocator.alloc(u16, try h.sampleCount(&pic.s));
+        defer t.allocator.free(pixels);
+        const frame = try h.reconstruct(&pic.s, &pic.p, &pic.slice, pixels);
+        try t.expectEqual(pic.s.chroma_format == 0, frame.coded.cb == null);
+        try t.expectEqual(pic.s.chroma_format == 0, frame.coded.cr == null);
+        var crc = std.hash.Crc32.init();
+        for (pixels) |v| {
+            var bytes: [2]u8 = undefined;
+            std.mem.writeInt(u16, &bytes, v, .little);
+            crc.update(&bytes);
+        }
+        try t.expectEqual(@as(u32, case[1]), crc.final());
+    }
+}
+
+test "visible plane views share coded storage and retain stride" {
+    var pic = try Picture.parse(stream);
+    var pixels: [6049]u16 = @splat(0xdead);
+    try t.expectEqual(6048, try h.sampleCount(&pic.s));
+    try t.expectError(error.BufferTooSmall, h.reconstruct(&pic.s, &pic.p, &pic.slice, pixels[0..6047]));
+    try t.expectEqual(0xdead, pixels[0]);
+    pic.s.crop_left = 2;
+    pic.s.crop_top = 4;
+    const f = try h.reconstruct(&pic.s, &pic.p, &pic.slice, &pixels);
+    try t.expectEqual(0xdead, pixels[6048]);
+    try t.expectEqual(72, f.visible.y.stride);
+    try t.expectEqual(66, f.visible.y.width);
+    try t.expectEqual(50, f.visible.y.height);
+    try t.expect(f.visible.y.row(0).ptr == f.coded.y.row(4)[2..].ptr);
+    try t.expect(f.visible.cr.?.row(24).ptr == f.coded.cr.?.row(26)[1..].ptr);
+    try t.expectEqual(33, f.visible.cb.?.row(0).len);
+    for (f.visible.y.row(49)) |v| try t.expectEqual(16, v);
+}
+
+test "reject incomplete slice and malformed crop before reconstruction" {
+    var pic = try flatPicture();
+    var pixels: [768]u16 = undefined;
+    pic.s.coded_width = 32;
+    try t.expectError(error.IncompletePicture, h.reconstruct(&pic.s, &pic.p, &pic.slice, &pixels));
+    pic.s.crop_top = 1;
+    try t.expectError(error.InvalidDimensions, h.sampleCount(&pic.s));
+}

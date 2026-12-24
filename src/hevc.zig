@@ -1,4 +1,4 @@
-//! HEVC framing and single-layer parameter sets. All byte slices borrow their source.
+//! HEVC framing, single-layer intra decoding and pre-filter reconstruction.
 pub const intra = @import("hevc/intra.zig");
 const std = @import("std");
 const Reader = @import("bmff.zig").Reader;
@@ -192,3 +192,10 @@ pub const AnnexB = struct {
         return n;
     }
 };
+
+const reconstruction = @import("hevc/reconstruct.zig");
+pub const reconstruct = reconstruction.reconstruct;
+pub const sampleCount = reconstruction.sampleCount;
+pub const Frame = reconstruction.Frame;
+pub const Plane = reconstruction.Plane;
+pub const Picture = reconstruction.Picture;
