@@ -154,25 +154,31 @@ pub fn decodeItem(a: Allocator, file: *const heif.Container, id: u32, options: O
     const channel: usize = if (wide) 2 else 1;
     for (0..view.h) |y| {
         var src = view.point(0, y);
-        var dst = pixels[y * stride ..];
-        for (0..view.w) |x| {
-            const rgb = converter.rgb(pic, @intCast(src[0]), @intCast(src[1]));
-            inline for (0..3) |k| put(dst[k * channel ..], rgb[k], wide);
-            if (format.alpha()) {
-                const max: u32 = if (wide) 65535 else 255;
-                var opacity = max;
-                if (alpha) |mask| {
-                    const plane = mask.picture.y;
-                    const pos = alpha_view.point(x, y);
-                    const sample = plane.row(@intCast(pos[1]))[@intCast(pos[0])];
-                    const peak = (@as(u32, 1) << @intCast(plane.depth)) - 1;
-                    opacity = (@as(u32, sample) * max + peak / 2) / peak;
-                }
-                put(dst[3 * channel ..], @intCast(opacity), wide);
+        const row = pixels[y * stride ..][0..stride];
+        if (view.right[0] == 1) {
+            switch (format) {
+                inline else => |fmt| converter.writeRow(pic, @intCast(src[0]), @intCast(src[1]), row, fmt),
             }
-            src += view.right;
-            dst = dst[format.pixelSize()..];
+        } else {
+            for (0..view.w) |x| {
+                const rgb = converter.rgb(pic, @intCast(src[0]), @intCast(src[1]));
+                inline for (0..3) |k| put(row[x * format.pixelSize() + k * channel ..], rgb[k], wide);
+                src += view.right;
+            }
         }
+        // Alpha can have its own orientation, crop and sample depth.
+        if (format.alpha()) for (0..view.w) |x| {
+            const max: u32 = if (wide) 65535 else 255;
+            var opacity = max;
+            if (alpha) |mask| {
+                const plane = mask.picture.y;
+                const pos = alpha_view.point(x, y);
+                const sample = plane.row(@intCast(pos[1]))[@intCast(pos[0])];
+                const peak = (@as(u32, 1) << @intCast(plane.depth)) - 1;
+                opacity = (@as(u32, sample) * max + peak / 2) / peak;
+            }
+            put(row[x * format.pixelSize() + 3 * channel ..], @intCast(opacity), wide);
+        };
     }
     return .{
         .allocator = a,

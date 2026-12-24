@@ -64,6 +64,55 @@ fn sample(p: hevc.Plane, x: Axis, y: Axis) i32 {
     return (4 - y.fraction) * u + y.fraction * v;
 }
 
+// Half a row vector of chroma expands to alternating even and odd
+// luma positions. Interpolate vertically first without dividing so the
+// two separable filters retain all four fractional bits.
+const lanes = @import("hevc/simd.zig").lanes;
+const width = @max(4, lanes);
+const Codes = @Vector(width, u16);
+const Wide = @Vector(width, i64);
+
+fn vertical(comptime count: usize, p: hevc.Plane, x: usize, y: Axis) @Vector(count, i32) {
+    const V = @Vector(count, i32);
+    const a: @Vector(count, u16) = p.row(y.lo)[x..][0..count].*;
+    const top: V = @intCast(a);
+    if (y.fraction == 0) return top * @as(V, @splat(4));
+    const b: @Vector(count, u16) = p.row(y.hi)[x..][0..count].*;
+    return top * @as(V, @splat(4 - y.fraction)) + @as(V, @intCast(b)) * @as(V, @splat(y.fraction));
+}
+
+fn interpolate(p: hevc.Plane, x: usize, y: Axis, phase: i32, method: Upsampling) Wide {
+    const half = width / 2;
+    const V = @Vector(half, i32);
+    const j = x / 2;
+    const mid = vertical(half, p, j, y);
+    var even = mid * @as(V, @splat(4));
+    var odd = even;
+    if (method == .bilinear) {
+        var next: V = undefined;
+        inline for (0..half - 1) |k| next[k] = mid[k + 1];
+        next[half - 1] = vertical(1, p, @min(j + half, p.width - 1), y)[0];
+        if (phase == 0) {
+            odd = (mid + next) * @as(V, @splat(2));
+        } else {
+            var prev: V = undefined;
+            prev[0] = vertical(1, p, j -| 1, y)[0];
+            inline for (1..half) |k| prev[k] = mid[k - 1];
+            even = mid * @as(V, @splat(3)) + prev;
+            odd = mid * @as(V, @splat(3)) + next;
+        }
+    }
+    const mask = comptime blk: {
+        var indices: [width]i32 = undefined;
+        for (0..half) |k| {
+            indices[2 * k] = @intCast(k);
+            indices[2 * k + 1] = ~@as(i32, @intCast(k));
+        }
+        break :blk indices;
+    };
+    return @intCast(@shuffle(i32, even, odd, mask));
+}
+
 // Exact decimal H.273 weights shared by both matrix directions.
 pub const denominator = 10000;
 pub fn coefficients(matrix: u16) ![2]i64 {
@@ -135,6 +184,62 @@ pub const Converter = struct {
         return @intCast(std.math.clamp((v + 8 * unit) >> 24, 0, self.max));
     }
 
+    fn finishBatch(self: *const Converter, v: Wide) Codes {
+        const rounded = (v + @as(Wide, @splat(8 * unit))) >> @splat(24);
+        return @intCast(@min(@as(Wide, @splat(self.max)), @max(@as(Wide, @splat(0)), rounded)));
+    }
+
+    fn direct(p: hevc.Plane, x: usize, y: usize, offset: i32) Wide {
+        const codes: Codes = p.row(y)[x..][0..width].*;
+        return (@as(Wide, @intCast(codes)) - @as(Wide, @splat(offset))) * @as(Wide, @splat(16));
+    }
+
+    fn batch(self: *const Converter, pic: *const hevc.Picture, x: usize, y: usize) [3]Codes {
+        const scale: Wide = @splat(self.y_scale);
+        const l = direct(pic.y, x, y, self.black) * scale;
+        const cb = pic.cb orelse return @splat(self.finishBatch(l));
+        const cr = pic.cr.?;
+        if (self.identity) return .{
+            self.finishBatch(direct(cr, x, y, self.black) * scale),
+            self.finishBatch(l),
+            self.finishBatch(direct(cb, x, y, self.black) * scale),
+        };
+        const yy = Axis.at(y, cb.height, self.dy, self.phase_y, self.method);
+        const center: Wide = @splat(self.center * 16);
+        const u = if (self.dx) interpolate(cb, x, yy, self.phase_x, self.method) - center else direct(cb, x, y, self.center);
+        const v = if (self.dx) interpolate(cr, x, yy, self.phase_x, self.method) - center else direct(cr, x, y, self.center);
+        return .{
+            self.finishBatch(l + v * @as(Wide, @splat(self.rv))),
+            self.finishBatch(l + u * @as(Wide, @splat(self.gu)) + v * @as(Wide, @splat(self.gv))),
+            self.finishBatch(l + u * @as(Wide, @splat(self.bu))),
+        };
+    }
+
+    inline fn packRgb(comptime format: Format, dst: []u8, channels: [3]u16) void {
+        inline for (channels, 0..) |v, k| {
+            if (format.wide()) std.mem.writeInt(u16, dst[k * 2 ..][0..2], v, .little) else dst[k] = @intCast(v);
+        }
+    }
+
+    // Process complete, even-aligned spans. A crop may start on an odd
+    // column, and the last span must never read beyond the visible row.
+    pub fn writeRow(self: *const Converter, pic: *const hevc.Picture, x: usize, y: usize, bytes: []u8, comptime format: Format) void {
+        const step = comptime format.pixelSize();
+        var i: usize = 0;
+        while (i < bytes.len / step) {
+            if (lanes > 1 and i + width <= bytes.len / step and (!self.dx or (x + i) % 2 == 0)) {
+                const rgbv = self.batch(pic, x + i, y);
+                inline for (0..width) |j| {
+                    packRgb(format, bytes[(i + j) * step ..], .{ rgbv[0][j], rgbv[1][j], rgbv[2][j] });
+                }
+                i += width;
+            } else {
+                packRgb(format, bytes[i * step ..], self.rgb(pic, x + i, y));
+                i += 1;
+            }
+        }
+    }
+
     pub fn rgb(self: *const Converter, pic: *const hevc.Picture, x: usize, y: usize) [3]u16 {
         const l = (pic.y.row(y)[x] - self.black) * self.y_scale * 16;
         const cb = pic.cb orelse return @splat(self.finish(l));
@@ -170,4 +275,35 @@ test "limited range BT.601, identity GBR and 10-bit expansion" {
     try std.testing.expectEqual([3]u16{ 0, 0, 0 }, wide.rgb(&pic, 0, 0));
     codes[0] = 940;
     try std.testing.expectEqual([3]u16{ 65535, 65535, 65535 }, wide.rgb(&pic, 0, 0));
+}
+
+test "SIMD upsampling and packed rows match scalar RGB at edges and odd crops" {
+    var data: [3][41 * 7]u16 = undefined;
+    var rng = std.Random.DefaultPrng.init(173);
+    for ([_]u32{ 8, 10, 12 }) |bits| {
+        for (&data) |*buf| for (buf) |*v| {
+            v.* = rng.random().int(u16) >> @intCast(16 - bits);
+        };
+        for ([_]usize{ 32, 37 }) |w| for ([_]u32{ 0, 1, 2, 3, 3 }, [_]u16{ 6, 1, 7, 9, 0 }) |layout, matrix| {
+            var planes: [3]hevc.Plane = undefined;
+            for (&planes, &data, 0..) |*p, *buf, k| {
+                p.* = .{ .samples = buf, .stride = 41, .depth = bits, .width = if (k != 0 and layout < 3) (w + 1) / 2 else w, .height = if (k != 0 and layout == 1) 4 else 7 };
+            }
+            const pic = hevc.Picture{ .y = planes[0], .cb = if (layout == 0) null else planes[1], .cr = if (layout == 0) null else planes[2] };
+            for (0..@as(usize, if (layout == 1) 6 else 1)) |loc| for ([_]bool{ false, true }) |full| for (std.meta.tags(Upsampling)) |method| {
+                const c = Color{ .matrix = matrix, .chroma_location = @intCast(loc), .full_range = full };
+                inline for (comptime std.meta.tags(Format)) |fmt| {
+                    const converter = try Converter.init(pic, layout, c, method, fmt.wide());
+                    const step = comptime fmt.pixelSize();
+                    for (0..7) |y| for (0..2) |x| {
+                        var actual: [37 * step]u8 = @splat(0xaa);
+                        var expected = actual;
+                        converter.writeRow(&pic, x, y, actual[0 .. (w - x) * step], fmt);
+                        for (x..w) |i| Converter.packRgb(fmt, expected[(i - x) * step ..], converter.rgb(&pic, i, y));
+                        try std.testing.expectEqualSlices(u8, &expected, &actual);
+                    };
+                }
+            };
+        };
+    }
 }

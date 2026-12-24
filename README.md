@@ -384,6 +384,13 @@ The stream contains one picture. Use `heic.encode` above for a complete file.
 
 ### SIMD acceleration
 
+RGB and RGBA conversion uses integer vectors in both directions. The
+encoder keeps the weighted RGB sums unrounded through 4:2:2 and 4:2:0
+downsampling. The decoder retains four fractional bits through chroma
+interpolation and the color matrix. Both paths round at the same point
+as the scalar code. Partial batches and decoded rows that run backwards
+or along a column use scalar conversion.
+
 Planar, DC and all 33 angular predictors use integer vectors. The decoder
 adds residuals in signed 32-bit lanes before clipping to the sample range.
 The fast encoder uses vector absolute differences to rank its modes.

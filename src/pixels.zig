@@ -135,6 +135,84 @@ const Matrix = struct {
     }
 };
 
+// Each lane represents a different pixel. Tap sums need at most 20 bits,
+// but the products for the final rational scaling require 64 bits.
+const lanes = @import("hevc/simd.zig").lanes;
+const width = @max(4, lanes);
+const V = @Vector(width, i64);
+const Codes = @Vector(width, u16);
+const Batch = [3]V;
+
+fn load(comptime fmt: color.Format, comptime spacing: usize, bytes: []const u8, comptime channel: usize) V {
+    const step = comptime fmt.pixelSize() * spacing;
+    var v: V = undefined;
+    inline for (0..width) |i| {
+        v[i] = if (fmt.wide()) std.mem.readInt(u16, bytes[i * step + channel * 2 ..][0..2], .little) else bytes[i * step + channel];
+    }
+    return v;
+}
+
+fn loadRgb(comptime fmt: color.Format, comptime spacing: usize, bytes: []const u8) Batch {
+    return .{ load(fmt, spacing, bytes, 0), load(fmt, spacing, bytes, 1), load(fmt, spacing, bytes, 2) };
+}
+
+fn filteredBatch(src: *const Source, comptime fmt: color.Format, x: usize, yy: Axis, centered: bool) Batch {
+    const step = comptime fmt.pixelSize();
+    var sum: Batch = @splat(@splat(0));
+    for (0..yy.count) |j| {
+        const start = @min(yy.positions[j], src.input.height - 1) * src.stride;
+        const row = src.input.pixels[start..];
+        const even = loadRgb(fmt, 2, row[2 * x * step ..]);
+        const odd = loadRgb(fmt, 2, row[(2 * x + 1) * step ..]);
+        inline for (0..3) |k| {
+            var pair = even[k] + odd[k];
+            if (!centered) {
+                // The preceding odd pixel is the left tap, including
+                // across batch boundaries. At x=0 replicate the first pixel.
+                var left: V = undefined;
+                left[0] = src.channel(row[(2 * x -| 1) * step ..], k);
+                inline for (1..width) |i| left[i] = odd[k][i - 1];
+                pair += left + even[k];
+            }
+            sum[k] += pair * @as(V, @splat(yy.weights[j]));
+        }
+    }
+    return sum;
+}
+
+fn batchLuma(m: *const Matrix, rgb: Batch) V {
+    var sum: V = @splat(0);
+    inline for (0..3) |k| sum += rgb[k] * @as(V, @splat(m.weights[k]));
+    return sum;
+}
+
+// A single channel times a 12-bit span fits in 28 bits. Specialize
+// the divisor so the compiler can use vector multiplies and shifts.
+fn componentBatch(comptime fmt: color.Format, value: V, span: i64, base: i64) Codes {
+    const peak = comptime if (fmt.wide()) 65535 else 255;
+    if (span == peak and base == 0) return @intCast(value);
+    const U = @Vector(width, u32);
+    const product = @as(U, @intCast(value)) * @as(U, @splat(@intCast(span)));
+    const result = (product + @as(U, @splat(peak / 2))) / @as(U, @splat(peak));
+    return @intCast(result + @as(U, @splat(@intCast(base))));
+}
+
+fn scaled(value: V, span: i64, den: i64, base: i64) V {
+    // Bias before dividing. Even the most negative chroma difference
+    // contributes only -span/2, so the biased numerator is nonnegative.
+    const numerator = value * @as(V, @splat(span)) + @as(V, @splat(base * den + (den >> 1)));
+    return @divTrunc(numerator, @as(V, @splat(den)));
+}
+
+fn storeChroma(m: *const Matrix, cb: []u16, cr: []u16, rgb: Batch, luma: V, weight: i64) void {
+    inline for (.{ 2, 0 }, .{ cb, cr }) |k, row| {
+        const diff = rgb[k] * @as(V, @splat(D)) - luma;
+        const den = 2 * (D - m.weights[k]) * m.input_peak * weight;
+        const code = scaled(diff, m.chroma_span, den, m.center);
+        row[0..width].* = @as(Codes, @intCast(@min(@as(V, @splat(m.peak)), @max(@as(V, @splat(0)), code))));
+    }
+}
+
 fn plane(buf: []u16, w: usize, h: usize, bits: u32) Plane {
     return .{ .samples = buf[0 .. w * h], .width = w, .height = h, .stride = w, .depth = bits };
 }
@@ -196,40 +274,108 @@ pub fn encodePixels(a: std.mem.Allocator, input: Pixels, opts: Options) ![]u8 {
 }
 
 fn convert(src: *const Source, m: *const Matrix, pic: hevc.Picture, alpha: ?Plane, identity: bool, phase: [2]u8) void {
+    switch (src.input.format) {
+        inline else => |fmt| convertRows(fmt, lanes > 1, src, m, pic, alpha, identity, phase),
+    }
+}
+
+fn convertRows(comptime fmt: color.Format, comptime vectorized: bool, src: *const Source, m: *const Matrix, pic: hevc.Picture, alpha: ?Plane, identity: bool, phase: [2]u8) void {
     const y = pic.y;
     const cb = pic.cb.?;
     const cr = pic.cr.?;
     const sx = cb.width != y.width;
     const sy = cb.height != y.height;
-    for (0..y.height) |j| for (0..y.width) |i| {
-        const bytes = src.pixel(i, j);
-        const rgb = src.rgb(bytes);
-        if (alpha) |mask| {
-            if (i < mask.width and j < mask.height) mask.row(j)[i] = @intCast(rounded(src.channel(bytes, 3) * m.peak, src.peak));
-        }
-        if (identity) {
-            y.row(j)[i] = m.component(rgb[1]);
-            cb.row(j)[i] = m.component(rgb[2]);
-            cr.row(j)[i] = m.component(rgb[0]);
-        } else {
-            const luma = @reduce(.Add, rgb * m.weights);
-            y.row(j)[i] = @intCast(m.black + rounded(luma * m.span, D * src.peak));
-            if (!sx) {
-                const uv = m.chroma(rgb, 1);
-                cb.row(j)[i] = uv[0];
-                cr.row(j)[i] = uv[1];
+    for (0..y.height) |j| {
+        var i: usize = 0;
+        if (vectorized) while (i + width <= src.input.width) : (i += width) {
+            const start = @min(j, src.input.height - 1) * src.stride + i * fmt.pixelSize();
+            const bytes = src.input.pixels[start..];
+            const rgb = loadRgb(fmt, 1, bytes);
+            if (fmt.alpha() and j < src.input.height) {
+                alpha.?.row(j)[i..][0..width].* = componentBatch(fmt, load(fmt, 1, bytes, 3), m.peak, 0);
+            }
+            if (identity) {
+                inline for (.{ 1, 2, 0 }, .{ y, cb, cr }) |k, p| {
+                    p.row(j)[i..][0..width].* = componentBatch(fmt, rgb[k], m.span, m.black);
+                }
+            } else {
+                const luma = batchLuma(m, rgb);
+                y.row(j)[i..][0..width].* = @as(Codes, @intCast(scaled(luma, m.span, D * src.peak, m.black)));
+                if (!sx) storeChroma(m, cb.row(j)[i..], cr.row(j)[i..], rgb, luma, 1);
+            }
+        };
+        while (i < y.width) : (i += 1) {
+            const bytes = src.pixel(i, j);
+            const rgb = src.rgb(bytes);
+            if (alpha) |mask| {
+                if (i < mask.width and j < mask.height) mask.row(j)[i] = @intCast(rounded(src.channel(bytes, 3) * m.peak, src.peak));
+            }
+            if (identity) {
+                y.row(j)[i] = m.component(rgb[1]);
+                cb.row(j)[i] = m.component(rgb[2]);
+                cr.row(j)[i] = m.component(rgb[0]);
+            } else {
+                const luma = @reduce(.Add, rgb * m.weights);
+                y.row(j)[i] = @intCast(m.black + rounded(luma * m.span, D * src.peak));
+                if (!sx) {
+                    const uv = m.chroma(rgb, 1);
+                    cb.row(j)[i] = uv[0];
+                    cr.row(j)[i] = uv[1];
+                }
             }
         }
-    };
+    }
     if (sx) {
         for (0..cb.height) |j| {
             const yy = Axis.taps(j, sy, phase[1]);
-            for (0..cb.width) |i| {
+            var i: usize = 0;
+            if (vectorized) while (2 * (i + width) <= src.input.width) : (i += width) {
+                const centered = phase[0] == 1;
+                const rgb = filteredBatch(src, fmt, i, yy, centered);
+                const weight = yy.sum * @as(i64, if (centered) 2 else 4);
+                storeChroma(m, cb.row(j)[i..], cr.row(j)[i..], rgb, batchLuma(m, rgb), weight);
+            };
+            while (i < cb.width) : (i += 1) {
                 const xx = Axis.taps(i, true, phase[0]);
                 const uv = m.chroma(filtered(src, xx, yy), xx.sum * yy.sum);
                 cb.row(j)[i] = uv[0];
                 cr.row(j)[i] = uv[1];
             }
+        }
+    }
+}
+
+test "SIMD conversion and downsampling match scalar planes including padding" {
+    const w = 35;
+    const h = 5;
+    const n = (w + 1) * (h + 1);
+    var input: [h * (w * 8 + 3)]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(347);
+    rng.random().bytes(&input);
+    inline for (comptime std.meta.tags(color.Format)) |fmt| {
+        const stride = w * fmt.pixelSize() + 3;
+        const src = try Source.init(.{ .pixels = input[0 .. stride * h - 3], .width = w, .height = h, .stride = stride, .format = fmt });
+        for (std.meta.tags(Chroma)) |layout| {
+            const sy = layout == .yuv420;
+            const sx = sy or layout == .yuv422;
+            const identity = layout == .rgb;
+            const pw = w + @as(usize, @intFromBool(sx));
+            const ph = h + @as(usize, @intFromBool(sy));
+            const cw = if (sx) pw / 2 else pw;
+            const ch = if (sy) ph / 2 else ph;
+            for ([_]u32{ 8, 10, 12 }) |bits| for ([_]bool{ false, true }) |full| {
+                const m = try Matrix.init(.{ .matrix = if (identity) 0 else 9, .full_range = full }, bits, src.peak);
+                for (0..@as(usize, if (sy) 6 else 1)) |loc| {
+                    const phase = try color.chromaPhase(@intCast(loc));
+                    var results: [2][4 * n]u16 = @splat(@splat(0xffff));
+                    inline for (&results, .{ false, true }) |*buf, vectorized| {
+                        const pic = hevc.Picture{ .y = plane(buf, pw, ph, bits), .cb = plane(buf[n..], cw, ch, bits), .cr = plane(buf[2 * n ..], cw, ch, bits) };
+                        const alpha = if (fmt.alpha()) plane(buf[3 * n ..], w, h, bits) else null;
+                        convertRows(fmt, vectorized, &src, &m, pic, alpha, identity, phase);
+                    }
+                    try std.testing.expectEqualSlices(u16, &results[0], &results[1]);
+                }
+            };
         }
     }
 }
