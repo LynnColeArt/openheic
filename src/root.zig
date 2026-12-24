@@ -1,3 +1,4 @@
+pub const depth = @import("depth.zig");
 pub const hevc = @import("hevc.zig");
 const std = @import("std");
 const bmff = @import("bmff.zig");
@@ -61,4 +62,5 @@ test {
     _ = @import("container_test.zig");
     _ = @import("hevc_test.zig");
     _ = @import("image_test.zig");
+    _ = @import("depth_test.zig");
 }

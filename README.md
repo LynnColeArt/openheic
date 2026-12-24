@@ -66,8 +66,52 @@ pub fn inspectDepth(allocator: std.mem.Allocator, bytes: []const u8) !void {
 `auxl`. It returns null if absent. `decodePlanes` returns owned native
 samples in u16 rows before HEIF display transforms or RGB conversion.
 A depth map can have a different resolution from the primary image.
-Values may represent disparity or relative depth. The library does not
-interpret camera calibration or convert samples to meters.
+
+Use the depth item's ID to read its calibration. This example returns the
+first pixel's axial distance in meters when the file supplies absolute
+calibration. Missing depth or an invalid sample gives null. Relative and
+uncalibrated maps return distinct errors.
+
+```zig
+pub fn firstDistance(allocator: std.mem.Allocator, bytes: []const u8) !?f64 {
+    var file = try heic.parse(allocator, bytes);
+    defer file.deinit();
+    const item = try heic.depthItem(&file, file.primary_id) orelse return null;
+    const cal = try heic.depth.calibration(allocator, &file, item.id);
+    var map = try heic.decodePlanes(allocator, &file, item.id, 256_000_000);
+    defer map.deinit();
+
+    const y = map.planes.y;
+    const cv = try cal.converter(y.depth, .automatic);
+    return cv.meters(y.row(0)[0]);
+}
+```
+
+For a full map, pass a caller-owned `[]f64` of length `y.width * y.height`
+to `try cv.writeMeters(y, out)`. The result uses native row-major coordinates
+with NaN for invalid samples. No registration or lens correction is applied.
+
+- `cal.apple` reads uncompressed Apple RDF/XML linked by `cdsc` to the depth
+  item (up to 4 MiB). It exposes the integer and floating-point ranges,
+  accuracy, image type, native format, column-major camera matrices,
+  reference size, pixel size and eight-term lens distortion arrays when
+  present. The parser accepts scalar attributes and elements and RDF
+  sequences. DTDs and entity expansion are unsupported.
+- `.automatic` linearly restores Apple values and requires absolute accuracy.
+  Depth is already in meters. Normalized disparity is in inverse meters,
+  so Z = 1 / disparity. For relative photos, `error.RelativeDepth` prevents
+  metric output. Use `try apple.value(code)` to recover the nominal value
+  for effects. See [AVDepthData](https://developer.apple.com/documentation/avfoundation/avdepthdata)
+  and [accuracy](https://developer.apple.com/documentation/avfoundation/avdepthdata/accuracy).
+- `cal.representation` reads HEVC depth representation SEI in `auxC`.
+  Without Apple metadata, linear and inverse Z need an explicit scale
+  such as `.{ .meters_per_z = 0.001 }` for known millimeters. Rectified
+  pixel disparity needs `.{ .stereo = .{ .focal_px = fx, .baseline_m = b,
+  .offset_px = d0 } }`. Use primary-image pixel units for focal length and
+  zero-disparity offset (default 0). Z = fx × b / (disparity − d0).
+  The library never infers a baseline from camera pose. Missing scale or
+  range returns `error.MissingCalibration`. Nonlinear disparity conversion
+  is unsupported. See [ITU-T H.274 §8.22](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.274-202309-S%21%21PDF-E&lang=e&type=items#page=97).
 
 ## Inspect a file
 
@@ -275,7 +319,8 @@ This path needs no scratch allocator.
 Run `zig build test` and `zig build test -Doptimize=ReleaseSafe`.
 Tests run offline. The lossless x265 fixture `src/fixtures/grid.heic` combines
 four 16×16 tiles, a split extent, a 29×27 output, rotation, a cropped alpha
-image and a monochrome depth ramp.
+image and a monochrome depth ramp with synthetic absolute disparity
+metadata in both fragmented XMP and HEVC SEI.
 
 The small x265 streams in `src/hevc/fixtures` cover a
 lossless 16×16 input with known residuals (`exact`), a 32×32 test pattern

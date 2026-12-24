@@ -21,6 +21,8 @@ pub const Item = struct {
     kind: [4]u8,
     name: []const u8,
     hidden: bool,
+    content_type: ?[]const u8 = null,
+    content_encoding: ?[]const u8 = null,
     extents: []const []const u8 = &.{},
     properties: std.ArrayList(Property) = .empty,
     references: std.ArrayList(Reference) = .empty,
@@ -121,6 +123,14 @@ fn readInfo(a: Allocator, index: *Index, input: Reader) !void {
         const slot = try index.getOrPut(a, id);
         if (slot.found_existing) return error.DuplicateItem;
         slot.value_ptr.* = .{ .id = id, .kind = kind, .hidden = info.flags & 1 != 0, .name = entry.rest[0..end] };
+        if (is(kind, "mime")) {
+            const fields = entry.rest[end + 1 ..];
+            const mime = std.mem.sliceTo(fields, 0);
+            if (mime.len == fields.len) return error.InvalidItemInfo;
+            slot.value_ptr.content_type = mime;
+            const encoding = std.mem.sliceTo(fields[mime.len + 1 ..], 0);
+            if (encoding.len != 0) slot.value_ptr.content_encoding = encoding;
+        }
     }
     try r.finish();
 }
