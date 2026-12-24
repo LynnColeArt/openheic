@@ -1,0 +1,136 @@
+# OpenHEIC end-to-end benchmarks
+
+Measured at `6be0df7` on an AMD Ryzen 5 5600X (6 cores, 12 logical CPUs)
+running Linux x86-64. Zig 0.16.0, native ReleaseFast, `std.heap.smp_allocator`.
+The host was shared. Treat these as workload-specific baselines.
+
+## Reproduce
+
+Build from the repository root. Use the included grid for a smoke test
+and a photograph at least 512 pixels on each side for the crop runs.
+
+```sh
+zig build-exe -OReleaseFast --dep openheic -Mroot=tools/benchmark.zig \
+  -Mopenheic=src/root.zig -femit-bin=./bench
+./bench src/fixtures/grid.heic rgb 3
+./bench photo.heic decode 7
+./bench photo.heic fast 5
+for mode in rgb lossless fast; do ./bench photo.heic "$mode" 7 512; done
+for threads in 1 2 4 6 0; do ./bench photo.heic full 5 512 "$threads"; done
+```
+
+Arguments after the mode select an odd run count (default 5), center crop
+side (0 for the entire image), and full-search thread count including the
+caller (0 for automatic). Decode-only mode uses the original primary image.
+Each encode case takes a strided RGB8 view of an already decoded image
+and then benchmarks decoding the new file separately.
+
+- `rgb` uses the default lossless identity matrix and verifies exact RGB.
+- `lossless` codes the converted 4:2:0 planes losslessly. Conversion and
+  subsampling can change RGB pixels.
+- `fast` and `full` use 4:2:0 at QP 26 with the indicated search.
+
+Times cover the complete `encodePixels` or `decode` call, including
+allocations, color conversion and HEIF handling. Each operation warms up
+once. Input file I/O, source preparation, result comparison and destruction
+of the returned buffer are outside the timer. Every measured output must
+match the warm-up bytes. Reported throughput uses displayed pixels
+divided by median wall time. The harness retains reference buffers, so
+its peak memory use can exceed that of a single call.
+
+## Results
+
+The [raw measurements](benchmark-samples.csv) include sorted nanosecond samples and HEIC byte counts. The three local source photographs are identified below and are not distributed with the code.
+
+### Original HEIC to RGB8
+
+| Input | Dimensions | Median ms | MP/s | Runs |
+|---|---:|---:|---:|---:|
+| example | 1280×854 | 52.303 | 20.90 | 7 |
+| pug | 4032×3024 | 292.384 | 41.70 | 7 |
+| 200MP | 12240×16320 | 5008.015 | 39.89 | 3 |
+
+### RGB8 to HEIC and back
+
+Decode times below use the new HEIC. Full search uses automatic threading. Size comparisons at fixed QP do not establish equal visual quality.
+
+| Source | Dimensions | Mode | Encode ms | Decode ms | HEIC bytes |
+|---|---:|---|---:|---:|---:|
+| example | 1280×854 | fast | 50.903 | 49.784 | 283,605 |
+| example | 512×512 | rgb | 29.194 | 43.991 | 559,565 |
+| example | 512×512 | lossless | 16.492 | 21.948 | 244,811 |
+| example | 512×512 | fast | 13.950 | 12.389 | 68,590 |
+| example | 512×512 | full | 3038.942 | 10.983 | 63,607 |
+| pug | 4032×3024 | fast | 309.677 | 280.422 | 579,434 |
+| pug | 512×512 | rgb | 27.242 | 35.439 | 393,221 |
+| pug | 512×512 | lossless | 13.258 | 15.916 | 142,977 |
+| pug | 512×512 | fast | 8.353 | 8.247 | 27,351 |
+| pug | 512×512 | full | 2854.623 | 7.399 | 23,592 |
+
+### Full search on the 512×512 pug crop
+
+| Requested threads | Median ms | Min–max ms | Speedup over serial |
+|---|---:|---:|---:|
+| 1 | 5155.471 | 5038–5476 | 1.00× |
+| 2 | 3089.230 | 2973–3316 | 1.67× |
+| 4 | 2334.865 | 2092–2530 | 2.21× |
+| 6 | 2538.493 | 2244–3067 | 2.03× |
+| Automatic (target 7) | 2854.623 | 2312–3521 | 1.81× |
+
+Automatic full search took 342× as long as fast search and produced a 13.7% smaller file on this crop. Each full-search setting produced 23,592 bytes. Four threads had the lowest median. Sample ranges overlap, and concurrent host load changed during these sequential runs. Repeat on an idle machine before changing defaults. [Search.choose](../src/hevc/search.zig) divides 35 luma modes among workers and waits at every coding-unit decision. Measure time waiting and duplicate evaluations before increasing the thread count. The serial profile below cannot distinguish these costs.
+
+## Where CPU time goes
+
+Linux hardware performance counters were unavailable. A separate ReleaseFast
+build linked a local signal sampler with libc. It recorded the interrupted
+instruction pointer every 1 ms of process CPU time with `ITIMER_PROF` during
+the relevant calls. GNU `addr2line -i` attributed each sample once to the
+innermost OpenHEIC source frame, including inlined functions. Percentages
+include runtime and unresolved samples in the denominator. These estimates
+are sensitive to inlining and sampling bias. Wall times above use the
+uninstrumented build.
+
+| Profile | Samples | Largest groups by source file |
+|---|---:|---|
+| Fast, full example image | 2,023 | encode 23.4%, write 22.7%, residual 19.6%, transform 14.0%, pixels 11.6%, cabac 4.5% |
+| Lossless RGB, full example image | 4,972 | write 48.6%, residual 24.4%, encode 10.2%, cabac 6.7% |
+| Full search, pug crop, one thread | 14,323 | write 29.9%, residual 22.1%, search 20.9%, transform 8.4%, predict 4.7%, cabac 3.0% |
+| Original pug decode | 2,738 | cabac 22.6%, color 18.7%, residual 12.5%, transform 10.7%, predict 6.4%, bits 5.4%, filter and deblock 3.3% |
+
+### Optimization priorities
+
+1. **Reduce repeated rate estimation in full search.** [Rate.decision](../src/hevc/write.zig)
+   alone took 28.7% of serial samples. [Residual encoding](../src/hevc/residual.zig)
+   took another 22.1% across the file. Try reusing the coefficient scan and
+   significance data for identical blocks across mode pairs. Replay the bins
+   against each trial's own CABAC state. The existing block cache reuses
+   coefficients, while the incoming probability state and range can differ.
+2. **Batch entropy coding in the fast and lossless paths.** The write,
+   residual and CABAC files accounted for roughly 47% of fast encoding and
+   80% of RGB lossless encoding. Arithmetic.bypassBits alone accounted for
+   25.5% of RGB lossless samples. Measure larger groups of consecutive
+   bypass bins and multi-bit normalization, preserving byte drain and carry
+   behavior. Block.predict also accounted for 15.6% of fast encoding.
+3. **Target the decode bit reader and independent grid tiles.**
+   [CABAC](../src/hevc/cabac.zig), residuals and bit input accounted for
+   40.5% of pug decode samples. The decoder currently reads bypass groups
+   one bit at a time. Test a buffered implementation against truncated
+   streams as well as valid ones. [Grid assembly](../src/assemble.zig)
+   decodes tiles serially. A bounded tile worker pool could overlap
+   independent decodes while retaining deterministic placement and memory
+   limits. Measure the memory cost first. Runtime copies and fills accounted
+   for about 15% of decode samples across the entire pipeline.
+4. **Measure RGB packing next.** Converter.packRgb alone took 8.3% of
+   pug decode samples. Try interleaved stores for contiguous RGB8 rows.
+   Further deblocking and SAO work has limited upside on this image.
+
+These are proposed experiments. Keep byte comparisons against the scalar
+and serial paths when evaluating any optimization.
+
+## Input SHA-256 digests
+
+```text
+7f8b363e4936c0666a25f64f3a92fda10bd8e5453be4592530b65a55dd98f3f2  example.heic
+1ddce96766efbfa0f6bdf634bdab26bdeff831393df8d67f4cdc7b7a7afebc67  pug.heic
+4dd7209010986a50b1049e54de47ae2188faef6d548213a9799e11fae1a317c6  200MP.heic
+```

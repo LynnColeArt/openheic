@@ -695,6 +695,9 @@ This path needs no scratch allocator.
 
 ## Development
 
+The [end-to-end benchmark](tools/benchmarks.md) measures packed RGB
+encoding and decoding, with separate runs for fast and full search.
+
 Run `zig build test` and `zig build test -Doptimize=ReleaseSafe`.
 Tests run offline. The lossless x265 fixture `src/fixtures/grid.heic` combines
 four 16×16 tiles, a split extent, a 29×27 output, rotation, a cropped alpha
